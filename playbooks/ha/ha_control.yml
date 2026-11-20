@@ -1,0 +1,12 @@
+---
+- name: "Module F - Controle de la Haute Disponibilite et des Watchdogs LRM"
+  hosts: localhost
+  gather_facts: false
+  vars:
+    ha_action: ""
+  tasks:
+    - name: "Execution de la brique HA"
+      ansible.builtin.include_tasks: ../tasks/task_ha_control.yml
+
+    - name: "Audit global post-HA"
+      ansible.builtin.include_tasks: ../tasks/run_all_checks.yml

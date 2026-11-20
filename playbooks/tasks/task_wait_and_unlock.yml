@@ -1,0 +1,105 @@
+---
+- name: "Sanitize - Initialisation de la joignabilite si lance en autonome"
+  ansible.builtin.include_tasks: ../checks/check_reachability.yml
+  when: first_online_node is not defined
+
+- name: "Sanitize - Verification du Quorum si un seul noeud est en ligne"
+  ansible.builtin.include_tasks: ../checks/check_quorum.yml
+  when:
+    - (first_online_node | default('')) != ''
+    - reachability_report.online_count == 1
+    - quorum_report is not defined
+
+- name: "Sanitize - Verification et attente des vraies taches Proxmox en cours"
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      ONLINE_JSON='{{ online_pve_nodes | default([]) | to_json }}'
+      TASKS_JSON=$(pvesh get /cluster/tasks --output-format json 2>/dev/null \
+        || echo "[]")
+
+      REAL_TASKS=$(echo "$TASKS_JSON" | jq \
+        --argjson online "$ONLINE_JSON" \
+        '[
+          .[]
+          | select(.endtime == null)
+          | select((.node as $n | $online | index($n)) != null)
+          | select(
+              (.type // "")
+              | test("^(vncproxy|vncshell|termproxy|spiceproxy|spiceshell)$")
+              | not
+            )
+        ] | length')
+
+      REPL_RUNNING=$(pvesh get /nodes/$(hostname)/replication \
+        --output-format json 2>/dev/null \
+        | jq '[.[] | select(.pid != null)] | length')
+
+      [ -z "$REAL_TASKS" ] && REAL_TASKS=0
+      [ -z "$REPL_RUNNING" ] && REPL_RUNNING=0
+
+      if [ "$REAL_TASKS" -eq 0 ] && [ "$REPL_RUNNING" -eq 0 ]
+      then
+        exit 0
+      fi
+
+      if [ "{{ force_mode | default('false') }}" = "true" ]
+      then
+        exit 0
+      fi
+
+      exit 1
+  delegate_to: "{{ first_online_node | default('localhost', true) }}"
+  become: true
+  register: wait_tasks_clear
+  retries: 12
+  delay: 3
+  until: wait_tasks_clear.rc == 0
+  when: (first_online_node | default('')) != ''
+  changed_when: false
+
+- name: "Sanitize - Rafraichissement de la sonde Invites"
+  ansible.builtin.include_tasks: ../checks/check_guests.yml
+  when: (first_online_node | default('')) != ''
+
+- name: "Sanitize - Suppression des verrous orphelins (ou tous verrous si --force)"
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      if [ "{{ item.type }}" = "lxc" ]
+      then
+        pct unlock {{ item.vmid }} 2>/dev/null || true
+      else
+        qm unlock {{ item.vmid }} 2>/dev/null || true
+      fi
+  delegate_to: "{{ item.current_node }}"
+  become: true
+  loop: >-
+    {{
+      (guests_report.guests | default([]) | selectattr('is_locked', 'equalto', true) | list)
+      if (force_mode | default(false) | bool)
+      else (guests_report.orphan_locked_guests | default([]))
+    }}
+  when:
+    - (first_online_node | default('')) != ''
+    - (guests_report.active_tasks_count | default(0) == 0) or (force_mode | default(false) | bool)
+  changed_when: true
+
+- name: "Sanitize - Reprise des VM en etat paused avant operation"
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: "qm resume {{ item.vmid }} 2>/dev/null || true"
+  delegate_to: "{{ item.current_node }}"
+  become: true
+  loop: >-
+    {{
+      guests_report.guests | default([])
+      | selectattr('status', 'equalto', 'paused')
+      | list
+    }}
+  when: (first_online_node | default('')) != ''
+  changed_when: true
+
+- name: "Sanitize - Verification finale des invites apres nettoyage"
+  ansible.builtin.include_tasks: ../checks/check_guests.yml
+  when: (first_online_node | default('')) != ''

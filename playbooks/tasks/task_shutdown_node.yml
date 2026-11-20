@@ -1,0 +1,185 @@
+---
+- name: "Shutdown - Verification du parametre target_node"
+  ansible.builtin.assert:
+    that:
+      - target_node in ['pve1', 'pve2']
+    fail_msg: "Parametre target_node invalide (attendu: pve1 ou pve2)"
+
+- name: "Shutdown - Attente des taches et nettoyage des verrous"
+  ansible.builtin.include_tasks: task_wait_and_unlock.yml
+
+- name: "Shutdown - Rafraichissement des sondes pre-extinction"
+  ansible.builtin.include_tasks: run_all_checks.yml
+
+- name: "Shutdown - Definition inconditionnelle du noeud survivant"
+  ansible.builtin.set_fact:
+    surviving_node: "{{ 'pve1' if target_node == 'pve2' else 'pve2' }}"
+    target_was_online: "{{ reachability_report.nodes[target_node].online | bool }}"
+    target_running_guests: >-
+      {{
+        guests_report.guests | default([])
+        | selectattr('current_node', 'equalto', target_node)
+        | selectattr('status', 'equalto', 'running')
+        | sort(attribute='startup_order', reverse=true)
+        | list
+      }}
+
+- name: "Shutdown - Auto-nettoyage des LRM restes actifs a vide"
+  ansible.builtin.include_tasks: task_ha_control.yml
+  vars:
+    ha_action: "disable"
+  when:
+    - target_was_online | bool
+    - ha_report.ha_resources_disarmed | bool
+    - ha_report.lrm_stuck_active_nodes | length > 0
+
+- name: "Shutdown - Barriere 1 (Absence de taches et de verrous)"
+  ansible.builtin.assert:
+    that:
+      - (force_mode | default(false) | bool) or (guests_report.active_tasks_count == 0)
+      - (force_mode | default(false) | bool) or (guests_report.locked_guests_count == 0)
+      - (force_mode | default(false) | bool) or (replication_report.active_syncs == 0)
+    fail_msg: >-
+      Extinction refusee :
+      {{ guests_report.blocking_reasons | join(' | ') }}
+      {{ replication_report.blocking_reasons | join(' | ') }}
+  when: target_was_online | bool
+
+- name: "Shutdown - Barriere 2 (Protection HA et Watchdogs)"
+  ansible.builtin.assert:
+    that:
+      - ha_report.safe_to_shutdown_nodes | bool
+    fail_msg: >-
+      Extinction refusee par la protection HA :
+      {{ ha_report.blocking_reasons | join(' | ') }}
+  when: target_was_online | bool
+
+- name: "Shutdown - Barriere 2b (Protection Ceph actif)"
+  ansible.builtin.assert:
+    that:
+      - (force_mode | default(false) | bool) or not (ceph_report.running | default(false) | bool)
+    fail_msg: >-
+      Extinction refusee : Ceph tourne encore sur {{ ceph_report.active_nodes | default([]) | join(', ') }}.
+      Quittez d'abord le mode CEPH pour rapatrier les disques et arreter Ceph proprement.
+  when: target_was_online | bool
+
+- name: "Shutdown - Barriere 3 (Protection du Quorum et du QDevice)"
+  ansible.builtin.assert:
+    that:
+      - >-
+        (allow_quorum_loss | default(false) | bool)
+        or (auto_single_node_quorum_fallback | default(true) | bool)
+        or (
+          (reachability_report.online_count == 2)
+          and (reachability_report.qnetd_pi_active | bool)
+          and (quorum_report.qdevice_alive | bool)
+          and (quorum_report.can_lose_one_node | bool)
+        )
+        or (
+          (reachability_report.online_count == 1)
+          and (reachability_report.qnetd_pi_active | bool)
+        )
+    fail_msg: "Extinction refusee : QDevice hors-ligne (utilisez --allow-quorum-loss)."
+  when: target_was_online | bool
+
+- name: "Shutdown - Barriere 4a (Refus si VM/CT allumes et stop_guests=false)"
+  ansible.builtin.assert:
+    that:
+      - (target_running_guests | length == 0) or (stop_guests | default(false) | bool)
+    fail_msg: >-
+      Extinction refusee : {{ target_running_guests | length }} VM/CT tournent
+      encore sur {{ target_node }} (utilisez --stop-guests).
+  when: target_was_online | bool
+
+- name: "Shutdown - Barriere 4b (Arret ordonne des VM/CT sur {{ target_node }})"
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      TIMEOUT="{{ guest_shutdown_timeout_seconds | default(60) }}"
+      if [ "{{ item.type }}" = "lxc" ]
+      then
+        pct shutdown {{ item.vmid }} --timeout "$TIMEOUT" --forceStop 1 \
+          || pct stop {{ item.vmid }}
+      else
+        qm shutdown {{ item.vmid }} --timeout "$TIMEOUT" --forceStop 1 \
+          || qm stop {{ item.vmid }}
+      fi
+  delegate_to: "{{ target_node }}"
+  become: true
+  loop: "{{ target_running_guests }}"
+  when:
+    - target_was_online | bool
+    - target_running_guests | length > 0
+    - stop_guests | default(false) | bool
+  changed_when: true
+
+- name: "Shutdown - Barriere 5 (Synchronisation finale pvesr avant coupure)"
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      LOCAL_NODE=$(hostname)
+      systemctl stop pvesr.timer 2>/dev/null || true
+
+      JOBS_JSON=$(pvesh get /cluster/replication --output-format json \
+        2>/dev/null || echo "[]")
+      for ROW in $(echo "$JOBS_JSON" | jq -c '.[] | select((.disable // 0) == 0)')
+      do
+        JOB_ID=$(echo "$ROW" | jq -r '.id')
+        VMID=$(echo "$ROW" | jq -r '.guest')
+        TARGET=$(echo "$ROW" | jq -r '.target')
+        if [ -f "/etc/pve/nodes/$LOCAL_NODE/lxc/$VMID.conf" ] \
+          || [ -f "/etc/pve/nodes/$LOCAL_NODE/qemu-server/$VMID.conf" ]
+        then
+          [ "$TARGET" != "$LOCAL_NODE" ] && (pvesr run --id "$JOB_ID" || true)
+        fi
+      done
+  delegate_to: "{{ target_node }}"
+  become: true
+  when:
+    - target_was_online | bool
+    - reachability_report.online_count == 2
+    - replication_report.jobs_enabled > 0
+  changed_when: true
+
+- name: "Shutdown - Commande d'extinction de {{ target_node }}"
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      sync
+      pvesh create /nodes/{{ target_node }}/status -command shutdown \
+        || systemctl poweroff
+  delegate_to: "{{ target_node }}"
+  become: true
+  when: target_was_online | bool
+  changed_when: true
+
+- name: "Shutdown - Attente de l'arret du service SSH sur {{ target_node }}"
+  ansible.builtin.wait_for:
+    host: "{{ hostvars[target_node]['ansible_host'] }}"
+    port: 22
+    delay: 3
+    timeout: 120
+    state: stopped
+  when: target_was_online | bool
+
+- name: "Shutdown - Verification de l'arret electrique (perte du Ping)"
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: "! ping -c 1 -W 1 {{ hostvars[target_node]['ansible_host'] }}"
+  register: ping_down_check
+  retries: 25
+  delay: 3
+  until: ping_down_check.rc == 0
+  when: target_was_online | bool
+  changed_when: false
+
+- name: "Shutdown - Maintien immediat du Quorum sur le noeud survivant"
+  ansible.builtin.include_tasks: task_heal_quorum.yml
+  vars:
+    heal_target_node: "{{ surviving_node }}"
+  when:
+    - target_was_online | bool
+    - reachability_report.nodes[surviving_node].online | bool
+
+- name: "Shutdown - Rafraichissement final des sondes"
+  ansible.builtin.include_tasks: run_all_checks.yml

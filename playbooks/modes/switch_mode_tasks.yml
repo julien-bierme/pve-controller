@@ -1,0 +1,245 @@
+---
+- name: "Verification du parametre target_mode"
+  ansible.builtin.assert:
+    that:
+      - target_mode in [
+          'eco_plus',
+          'eco',
+          'pve1',
+          'pve2',
+          'replication',
+          'ha',
+          'ceph'
+        ]
+      - (target_mode != 'ceph') or (ceph_enabled | default(false) | bool)
+    fail_msg: >-
+      Mode invalide ou Ceph desactive dans inventory/group_vars/all/ceph.yml : {{ target_mode }}.
+
+- name: "Phase 0a - Enregistrement du timestamp d'action et reset compteurs Idle"
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      date +%s > "{{ controller_action_ts_file }}"
+      echo "0" > "{{ controller_base_dir }}/state/idle_strikes_pve1"
+      echo "0" > "{{ controller_base_dir }}/state/idle_strikes_pve2"
+      echo "0" > "{{ controller_base_dir }}/state/idle_strikes_eco"
+  changed_when: false
+
+- name: "Phase 0b - Audit initial et auto-deblocage eventuel du Quorum"
+  ansible.builtin.include_tasks: ../tasks/run_all_checks.yml
+
+- name: "Phase 1a - Reveil initial si les 2 noeuds sont eteints"
+  ansible.builtin.include_tasks: ../tasks/task_wake_nodes.yml
+  vars:
+    wake_target: >-
+      {{
+        'pve1' if target_mode in ['eco_plus', 'pve1']
+        else ('pve2' if target_mode == 'pve2' else 'all')
+      }}
+  when: reachability_report.online_count == 0
+
+- name: "Phase 1b - Rafraichissement de l'audit si le cluster etait totalement eteint"
+  ansible.builtin.include_tasks: ../tasks/run_all_checks.yml
+  when: guests_report.total_guests == 0
+
+- name: "Phase 1c - Determination du besoin d'allumer les 2 noeuds (y compris sortie Ceph)"
+  ansible.builtin.set_fact:
+    leaving_ceph: >-
+      {{
+        (ceph_enabled | default(false) | bool)
+        and (target_mode != 'ceph')
+        and ((ceph_report.running | bool) or (ceph_report.guests_on_ceph_count > 0))
+      }}
+    need_both_nodes_awake: >-
+      {{
+        (target_mode in ['eco', 'replication', 'ha', 'ceph'])
+        or (
+          (ceph_enabled | default(false) | bool)
+          and (target_mode != 'ceph')
+          and ((ceph_report.running | bool) or (ceph_report.guests_on_ceph_count > 0))
+        )
+        or (
+          target_mode in ['eco_plus', 'pve1']
+          and not (guests_report.all_consolidated_on_pve1 | bool)
+        )
+        or (
+          target_mode == 'pve2'
+          and not (guests_report.all_consolidated_on_pve2 | bool)
+        )
+      }}
+    primary_single_node: >-
+      {{ 'pve1' if target_mode in ['eco_plus', 'pve1'] else 'pve2' }}
+
+- name: "Phase 1d - Reveil des 2 noeuds si requis par migration, bi-noeuds ou Ceph"
+  ansible.builtin.include_tasks: ../tasks/task_wake_nodes.yml
+  vars:
+    wake_target: "all"
+  when:
+    - need_both_nodes_awake | bool
+    - reachability_report.online_count < 2
+
+- name: "Phase 1e - Reveil du noeud unique si deja consolide mais eteint"
+  ansible.builtin.include_tasks: ../tasks/task_wake_nodes.yml
+  vars:
+    wake_target: "{{ primary_single_node }}"
+  when:
+    - not (need_both_nodes_awake | bool)
+    - not reachability_report.nodes[primary_single_node].online
+
+- name: "Phase 2 - Desarmement HA avant mouvements de disques ou de noeuds"
+  ansible.builtin.include_tasks: ../tasks/task_ha_control.yml
+  vars:
+    ha_action: "disable"
+  when: (target_mode not in ['ha', 'ceph']) or (leaving_ceph | bool) or (target_mode == 'ceph')
+
+- name: "Phase 2b (Sortie Ceph) - S'assurer que Ceph tourne si des disques doivent etre rapatries"
+  ansible.builtin.include_tasks: ../tasks/task_ceph_control.yml
+  vars:
+    ceph_action: "start"
+  when:
+    - leaving_ceph | bool
+    - ceph_report.guests_on_ceph_count > 0
+    - not (ceph_report.running | bool)
+
+- name: "Phase 2c (Sortie Ceph) - Rapatriement des disques Ceph RBD vers ZFS local"
+  ansible.builtin.include_tasks: ../tasks/task_guests_storage.yml
+  vars:
+    storage_direction: "to_local"
+  when:
+    - leaving_ceph | bool
+    - ceph_report.guests_on_ceph_count > 0
+
+- name: "Phase 2d (Sortie Ceph) - Arret propre de Ceph (noout + OSD/MGR/MON + veille HDD)"
+  ansible.builtin.include_tasks: ../tasks/task_ceph_control.yml
+  vars:
+    ceph_action: "stop"
+  when: leaving_ceph | bool
+
+- name: "Phase 2e (Entree Ceph) - Demarrage propre de Ceph (MON -> MGR -> OSD)"
+  ansible.builtin.include_tasks: ../tasks/task_ceph_control.yml
+  vars:
+    ceph_action: "start"
+  when: target_mode == 'ceph'
+
+- name: "Phase 3a - Arret pre-migration des invites onboot=0"
+  ansible.builtin.include_tasks: ../tasks/task_guests_boot_policy.yml
+  vars:
+    start_onboot_guests: false
+  when: stop_non_onboot | bool
+
+- name: "Phase 3b - Placement et migration des VM/CT selon la topologie du mode"
+  ansible.builtin.include_tasks: ../tasks/task_guests_placement.yml
+  vars:
+    placement_mode: >-
+      {{
+        'consolidate_pve1' if target_mode in ['eco_plus', 'pve1']
+        else ('consolidate_pve2' if target_mode == 'pve2' else 'distribute_nominal')
+      }}
+
+- name: "Phase 3c (Entree Ceph) - Migration des disques ZFS vers Ceph RBD"
+  ansible.builtin.include_tasks: ../tasks/task_guests_storage.yml
+  vars:
+    storage_direction: "to_ceph"
+  when: target_mode == 'ceph'
+
+- name: "Phase 4a - Demarrage des invites onboot=1 sur leur noeud cible"
+  ansible.builtin.include_tasks: ../tasks/task_guests_boot_policy.yml
+  vars:
+    start_onboot_guests: true
+
+- name: "Phase 4b - Configuration de la replication ZFS (pvesr)"
+  ansible.builtin.include_tasks: ../tasks/task_replication_control.yml
+  vars:
+    repl_action: >-
+      {{
+        'disable' if target_mode in ['eco_plus', 'pve1', 'pve2']
+        else 'enable'
+      }}
+
+- name: "Phase 4c - Activation de la Haute Disponibilite pour les modes HA et CEPH"
+  ansible.builtin.include_tasks: ../tasks/task_ha_control.yml
+  vars:
+    ha_action: "enable"
+  when: target_mode in ['ha', 'ceph']
+
+- name: "Phase 5a - Extinction securisee de pve2 (Modes eco_plus et pve1)"
+  ansible.builtin.include_tasks: ../tasks/task_shutdown_node.yml
+  vars:
+    target_node: "pve2"
+    stop_guests: "true"
+  when: target_mode in ['eco_plus', 'pve1']
+
+- name: "Phase 5b - Extinction securisee de pve1 (Mode pve2)"
+  ansible.builtin.include_tasks: ../tasks/task_shutdown_node.yml
+  vars:
+    target_node: "pve1"
+    stop_guests: "true"
+  when: target_mode == 'pve2'
+
+- name: "Phase 6 - Audit final post-transition des sondes"
+  ansible.builtin.include_tasks: ../tasks/run_all_checks.yml
+
+- name: "Verification stricte de conformite finale du mode {{ target_mode }}"
+  ansible.builtin.assert:
+    that:
+      - quorum_report.quorate | bool
+      - quorum_report.pmxcfs_writable | bool
+      - >-
+        (
+          target_mode in ['eco_plus', 'pve1']
+          and reachability_report.nodes.pve1.online
+          and not reachability_report.nodes.pve2.online
+          and (guests_report.all_consolidated_on_pve1 | bool)
+          and not (ceph_report.running | bool)
+          and replication_report.jobs_enabled == 0
+          and (ha_report.safe_to_shutdown_nodes | bool)
+        )
+        or (
+          target_mode == 'pve2'
+          and reachability_report.nodes.pve2.online
+          and not reachability_report.nodes.pve1.online
+          and (guests_report.all_consolidated_on_pve2 | bool)
+          and not (ceph_report.running | bool)
+          and replication_report.jobs_enabled == 0
+          and (ha_report.safe_to_shutdown_nodes | bool)
+        )
+        or (
+          target_mode in ['eco', 'replication']
+          and reachability_report.online_count == 2
+          and not (ceph_report.running | bool)
+          and ((guests_report.all_on_home_node | bool) or (force_mode | default(false) | bool))
+          and ((replication_report.replication_healthy | bool) or (force_mode | default(false) | bool))
+          and (ha_report.safe_to_shutdown_nodes | bool)
+        )
+        or (
+          target_mode == 'ha'
+          and reachability_report.online_count == 2
+          and not (ceph_report.running | bool)
+          and ((guests_report.all_on_home_node | bool) or (force_mode | default(false) | bool))
+          and ((replication_report.replication_healthy | bool) or (force_mode | default(false) | bool))
+          and (ha_report.quorum_ok | bool)
+        )
+        or (
+          target_mode == 'ceph'
+          and reachability_report.online_count == 2
+          and (ceph_report.running | bool)
+          and ((ceph_report.healthy | bool) or (force_mode | default(false) | bool))
+          and ((guests_report.all_on_home_node | bool) or (force_mode | default(false) | bool))
+          and (ha_report.quorum_ok | bool)
+        )
+    fail_msg: "Le cluster n'est pas dans l'etat final attendu pour {{ target_mode }}."
+
+- name: "Enregistrement du mode actif dans state/current_mode.json"
+  ansible.builtin.copy:
+    content: |
+      {{
+        {
+          'active_mode': target_mode,
+          'auto_shutdown_idle_enabled': (target_mode in ['eco_plus', 'eco']),
+          'updated_at': check_timestamp.stdout,
+          'allow_quorum_loss_used': (allow_quorum_loss | bool),
+          'forced': (force_mode | default(false) | bool)
+        } | to_nice_json
+      }}
+    dest: "{{ mode_state_file | default('/home/ansible/pve-controller/state/current_mode.json') }}"
+    mode: "0600"

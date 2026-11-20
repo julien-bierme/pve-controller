@@ -1,0 +1,141 @@
+---
+- name: "Sonde 9 - Verification de l'etat des services Ceph sur les noeuds en ligne"
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      INSTALLED="false"
+      command -v ceph >/dev/null 2>&1 && [ -f /etc/pve/ceph.conf ] && INSTALLED="true"
+
+      MON_UP="false"
+      MGR_UP="false"
+      OSD_COUNT=0
+      systemctl is-active --quiet "ceph-mon@$(hostname)" 2>/dev/null && MON_UP="true"
+      systemctl is-active --quiet "ceph-mgr@$(hostname)" 2>/dev/null && MGR_UP="true"
+      OSD_COUNT=$(systemctl list-units --type=service --state=running 'ceph-osd@*' --no-legend 2>/dev/null | wc -l)
+      [ -z "$OSD_COUNT" ] && OSD_COUNT=0
+
+      jq -n \
+        --arg node "$(hostname)" \
+        --argjson inst "$INSTALLED" \
+        --argjson mon "$MON_UP" \
+        --argjson mgr "$MGR_UP" \
+        --argjson osds "$OSD_COUNT" \
+        '{
+          node: $node,
+          installed: $inst,
+          mon_active: $mon,
+          mgr_active: $mgr,
+          running_osds: $osds,
+          any_active: ($mon or $mgr or ($osds > 0))
+        }'
+  delegate_to: "{{ item }}"
+  become: true
+  loop: "{{ online_pve_nodes }}"
+  register: per_node_ceph
+  changed_when: false
+  when:
+    - ceph_enabled | default(false) | bool
+    - online_pve_nodes | length > 0
+
+- name: "Sonde 9 - Consolidation globale de Ceph et inventaire des invites sur Ceph"
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      POOL_NAME="{{ ceph_pool_name | default('ceph-rbd') }}"
+      NODE_LIST=$(echo "{{
+        per_node_ceph.results | default([])
+        | map(attribute='stdout')
+        | map('from_json')
+        | list | to_json | b64encode
+      }}" | base64 -d)
+      [ -z "$NODE_LIST" ] && NODE_LIST="[]"
+
+      # Lister tous les CT/VM qui ont encore au moins un volume sur le stockage Ceph
+      GUESTS_ON_CEPH="[]"
+      for CONF in /etc/pve/nodes/*/lxc/*.conf /etc/pve/nodes/*/qemu-server/*.conf
+      do
+        [ -f "$CONF" ] || continue
+        if grep -Eq "^(rootfs|mp[0-9]+|scsi[0-9]+|virtio[0-9]+|sata[0-9]+|ide[0-9]+|efidisk[0-9]+|tpmstate[0-9]+|unused[0-9]+):[[:space:]]*${POOL_NAME}:" "$CONF" 
+        then
+          VMID=$(basename "$CONF" .conf)
+          GUESTS_ON_CEPH=$(echo "$GUESTS_ON_CEPH" | jq --argjson id "$VMID" '. + [$id] | unique')
+        fi
+      done
+
+      ANY_ACTIVE=$(echo "$NODE_LIST" | jq '[.[] | select(.any_active == true)] | length')
+      INSTALLED=$(echo "$NODE_LIST" | jq '[.[] | select(.installed == true)] | length')
+
+      CEPH_JSON="{}"
+      if [ "${ANY_ACTIVE:-0}" -gt 0 ] && command -v ceph >/dev/null 2>&1
+      then
+        CEPH_JSON=$(timeout 5 ceph status --format json 2>/dev/null || echo "{}")
+        echo "$CEPH_JSON" | jq empty 2>/dev/null || CEPH_JSON="{}"
+      fi
+
+      jq -n \
+        --arg pool "$POOL_NAME" \
+        --argjson enabled "{{ ceph_enabled | default(false) | lower }}" \
+        --argjson inst_cnt "${INSTALLED:-0}" \
+        --argjson nodes "$NODE_LIST" \
+        --argjson on_ceph "$GUESTS_ON_CEPH" \
+        --argjson st "$CEPH_JSON" \
+        '
+        ($st.health.status // "STOPPED") as $health
+        | ($st.osdmap.num_osds // 0) as $num_osds
+        | ($st.osdmap.num_up_osds // 0) as $up_osds
+        | ($st.osdmap.num_in_osds // 0) as $in_osds
+        | ($st.osdmap.flags // "" | tostring) as $flags
+        | ([ $nodes[] | select(.any_active == true) | .node ]) as $active_nodes
+        | {
+            enabled: $enabled,
+            installed: ($inst_cnt > 0),
+            pool_name: $pool,
+            running: (($active_nodes | length) > 0),
+            active_nodes: $active_nodes,
+            health: (if ($active_nodes | length) == 0 then "STOPPED" else $health end),
+            healthy: (
+              ($active_nodes | length) > 0
+              and ($health == "HEALTH_OK" or $health == "HEALTH_WARN")
+              and ($num_osds > 0)
+              and ($up_osds == $num_osds)
+            ),
+            noout_set: ($flags | test("noout")),
+            num_osds: $num_osds,
+            up_osds: $up_osds,
+            in_osds: $in_osds,
+            guests_on_ceph: $on_ceph,
+            guests_on_ceph_count: ($on_ceph | length),
+            nodes_detail: $nodes
+          }
+        '
+  delegate_to: "{{ first_online_node | default('localhost', true) }}"
+  become: true
+  register: raw_ceph
+  changed_when: false
+  when:
+    - ceph_enabled | default(false) | bool
+    - (first_online_node | default('')) != ''
+
+- name: "Sonde 9 - Enregistrement du rapport Ceph"
+  ansible.builtin.set_fact:
+    ceph_report: >-
+      {{
+        (raw_ceph.stdout | from_json)
+        if ((ceph_enabled | default(false) | bool) and ((first_online_node | default('')) != ''))
+        else {
+          'enabled': (ceph_enabled | default(false) | bool),
+          'installed': false,
+          'pool_name': (ceph_pool_name | default('ceph-rbd')),
+          'running': false,
+          'active_nodes': [],
+          'health': 'STOPPED',
+          'healthy': false,
+          'noout_set': false,
+          'num_osds': 0,
+          'up_osds': 0,
+          'in_osds': 0,
+          'guests_on_ceph': [],
+          'guests_on_ceph_count': 0,
+          'nodes_detail': []
+        }
+      }}

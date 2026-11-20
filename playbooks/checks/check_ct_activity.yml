@@ -1,0 +1,255 @@
+---
+- name: "Sonde 7 - Initialisation de la liste des rapports CT/VM Web"
+  ansible.builtin.set_fact:
+    web_guests_report: []
+
+- name: "Sonde 7 - Inspection generique de chaque invite Web via delegate_to"
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      VMID="{{ item.vmid }}"
+      NAME="{{ item.name }}"
+      DESC="{{ item.description | default('') }}"
+      G_TYPE="{{ item.type | default('lxc') }}"
+      G_IP="{{ item.ip }}"
+      WEB_URL="{{ item.web_url }}"
+      WEB_PORT="{{ item.web_port | default(443) }}"
+      AUTO_STOP="{{ item.auto_stop_when_idle | default(true) | lower }}"
+      MIN_UP="{{ item.min_uptime_sec | default(900) }}"
+
+      CHK_SSH="{{ item.checks.check_ssh_sessions | default(true) | lower }}"
+      CHK_NGINX="{{ item.checks.check_nginx_recent_sec | default(0) }}"
+      CHK_KBPS="{{ item.checks.check_net_kbps_threshold | default(0) }}"
+      IGNORE_NGX="{{ item.checks.ignore_nginx_patterns | default('__NONE__') }}"
+      ADMIN_PROCS="{{ item.checks.check_admin_processes | default([]) | join('|') }}"
+      EST_PORTS="{{ item.checks.check_established_ports | default([]) | join(' ') }}"
+      CUSTOM_CMD="{{ item.checks.custom_busy_cmd | default('') }}"
+
+      SINCE_ACT="{{ activity_report.seconds_since_last_action | default(9999) }}"
+
+      GUESTS_JSON=$(echo "{{ guests_report.guests | default([]) | to_json | b64encode }}" | base64 -d)
+      REACH_JSON=$(echo "{{ reachability_report.nodes | default({}) | to_json | b64encode }}" | base64 -d)
+
+      CURR_NODE=$(echo "$GUESTS_JSON" \
+        | jq -r --arg id "$VMID" '.[] | select((.vmid|tostring)==$id) | .current_node')
+      [ -z "$CURR_NODE" ] && CURR_NODE="{{ item.default_node | default('pve1') }}"
+
+      G_STATUS=$(echo "$GUESTS_JSON" \
+        | jq -r --arg id "$VMID" '.[] | select((.vmid|tostring)==$id) | .status')
+      [ -z "$G_STATUS" ] && G_STATUS="stopped"
+
+      NODE_ONLINE=$(echo "$REACH_JSON" \
+        | jq -r --arg n "$CURR_NODE" '.[$n].online // false')
+
+      if [ "$NODE_ONLINE" != "true" ] || [ "$G_STATUS" != "running" ]
+      then
+        REASON="CT eteint"
+        [ "$NODE_ONLINE" != "true" ] && REASON="Noeud porteur ($CURR_NODE) eteint"
+        jq -n \
+          --argjson vmid "$VMID" \
+          --arg name "$NAME" \
+          --arg desc "$DESC" \
+          --arg type "$G_TYPE" \
+          --arg ip "$G_IP" \
+          --arg url "$WEB_URL" \
+          --argjson port "$WEB_PORT" \
+          --arg node "$CURR_NODE" \
+          --argjson node_on "$NODE_ONLINE" \
+          --arg status "$G_STATUS" \
+          --argjson ready "false" \
+          --argjson autostop "$AUTO_STOP" \
+          --arg reason "$REASON" \
+          '{
+            vmid: $vmid,
+            name: $name,
+            description: $desc,
+            type: $type,
+            ip: $ip,
+            web_url: $url,
+            web_port: $port,
+            current_node: $node,
+            node_online: $node_on,
+            status: $status,
+            web_ready: $ready,
+            auto_stop_when_idle: $autostop,
+            uptime_seconds: 0,
+            net_kbps: 0,
+            idle_blockers: [$reason],
+            idle_ready_for_shutdown: false
+          }'
+        exit 0
+      fi
+
+      WEB_READY="false"
+      pct exec "$VMID" -- ss -tlnH 2>/dev/null | awk '{print $4}' | grep -Eq ":$WEB_PORT$" && WEB_READY="true"
+
+      run_in_guest()
+      {
+        pct exec "$VMID" -- bash -c "$1" 2>/dev/null
+      }
+
+      UPTIME_S=$(run_in_guest "awk '{print int(\$1)}' /proc/uptime")
+      [ -z "$UPTIME_S" ] && UPTIME_S=0
+
+      SSH_CNT=0
+      if [ "$CHK_SSH" = "true" ]
+      then
+        SSH_CNT=$(run_in_guest "who | awk '\$1 != "ansible"' | wc -l")
+        [ -z "$SSH_CNT" ] && SSH_CNT=0
+      fi
+
+      BUSY_PROCS=""
+      if [ -n "$ADMIN_PROCS" ]
+      then
+        BUSY_PROCS=$(run_in_guest "ps -eo comm= | grep -E '^($ADMIN_PROCS)$' | sort -u | tr '\n' ',' | sed 's/,$//'")
+      fi
+
+      NET_KBPS=0
+      if [ "$CHK_KBPS" -gt 0 ] 2>/dev/null
+      then
+        NET_KBPS=$(run_in_guest "
+          B1=\$(awk 'NR>2 && \$1 !~ /lo:/ {s+=\$2+\$10} END {print s+0}' /proc/net/dev)
+          sleep 2
+          B2=\$(awk 'NR>2 && \$1 !~ /lo:/ {s+=\$2+\$10} END {print s+0}' /proc/net/dev)
+          echo \$(( (B2 - B1) / 2048 ))
+        ")
+        [ -z "$NET_KBPS" ] && NET_KBPS=0
+      fi
+
+      NGX_RECENT=0
+      if [ "$CHK_NGINX" -gt 0 ] 2>/dev/null
+      then
+        NGX_RECENT=$(run_in_guest "
+          NOW=\$(date +%s)
+          CNT=0
+          for F in /var/log/nginx/*access.log
+          do
+            [ -f \"\$F\" ] || continue
+            MTIME=\$(stat -c %Y \"\$F\" 2>/dev/null || echo 0)
+            if [ \$((NOW - MTIME)) -le $CHK_NGINX ]
+            then
+              LINES=\$(tail -n 30 \"\$F\" | grep -Ev '$IGNORE_NGX' | wc -l)
+              [ \"\$LINES\" -gt 0 ] && CNT=\$((CNT + 1))
+            fi
+          done
+          echo \$CNT
+        ")
+        [ -z "$NGX_RECENT" ] && NGX_RECENT=0
+      fi
+
+      PORT_CONNS=0
+      if [ -n "$EST_PORTS" ]
+      then
+        for P in $EST_PORTS
+        do
+          C=$(run_in_guest "ss -tn state established '( sport = :$P )' | tail -n +2 | wc -l")
+          PORT_CONNS=$((PORT_CONNS + ${C:-0}))
+        done
+      fi
+
+      CUSTOM_BUSY=0
+      if [ -n "$CUSTOM_CMD" ]
+      then
+        run_in_guest "$CUSTOM_CMD" && CUSTOM_BUSY=1
+      fi
+
+      jq -n \
+        --argjson vmid "$VMID" \
+        --arg name "$NAME" \
+        --arg desc "$DESC" \
+        --arg type "$G_TYPE" \
+        --arg ip "$G_IP" \
+        --arg url "$WEB_URL" \
+        --argjson port "$WEB_PORT" \
+        --arg node "$CURR_NODE" \
+        --argjson node_on "$NODE_ONLINE" \
+        --arg status "$G_STATUS" \
+        --argjson ready "$WEB_READY" \
+        --argjson autostop "$AUTO_STOP" \
+        --argjson up "$UPTIME_S" \
+        --argjson ssh "$SSH_CNT" \
+        --arg procs "$BUSY_PROCS" \
+        --argjson kbps "$NET_KBPS" \
+        --argjson ngx "$NGX_RECENT" \
+        --argjson pconns "$PORT_CONNS" \
+        --argjson cbusy "$CUSTOM_BUSY" \
+        --argjson min_up "$MIN_UP" \
+        --argjson max_kbps "$CHK_KBPS" \
+        --argjson ngx_win "$CHK_NGINX" \
+        --argjson since_act "$SINCE_ACT" \
+        '
+        [
+          (if $ssh > 0 then ($ssh|tostring) + " session(s) SSH dans le CT" else empty end),
+          (if ($procs | length) > 0 then "Op. admin en cours (" + $procs + ")" else empty end),
+          (if ($max_kbps > 0 and $kbps >= $max_kbps) then "Trafic reseau/Syncthing actif (" + ($kbps|tostring) + " KB/s >= " + ($max_kbps|tostring) + " KB/s)" else empty end),
+          (if ($ngx_win > 0 and $ngx > 0) then "Activite Web Nginx recente (< " + ($ngx_win|tostring) + "s)" else empty end),
+          (if $pconns > 0 then ($pconns|tostring) + " connexion(s) active(s)" else empty end),
+          (if $cbusy > 0 then "Sonde personnalisee active" else empty end),
+          (if $up < $min_up then "Uptime CT recent (" + ($up|tostring) + "s < " + ($min_up|tostring) + "s)" else empty end),
+          (if $since_act < $min_up then "Action controleur recente (" + ($since_act|tostring) + "s < " + ($min_up|tostring) + "s)" else empty end)
+        ] as $blk
+        | {
+            vmid: $vmid,
+            name: $name,
+            description: $desc,
+            type: $type,
+            ip: $ip,
+            web_url: $url,
+            web_port: $port,
+            current_node: $node,
+            node_online: $node_on,
+            status: $status,
+            web_ready: $ready,
+            auto_stop_when_idle: $autostop,
+            uptime_seconds: $up,
+            net_kbps: $kbps,
+            idle_blockers: $blk,
+            idle_ready_for_shutdown: ($autostop and (($blk | length) == 0))
+          }
+        '
+  delegate_to: >-
+    {{
+      (
+        (
+          guests_report.guests | default([])
+          | selectattr('vmid', 'equalto', item.vmid)
+          | map(attribute='current_node')
+          | first
+        ) | default(item.default_node | default('pve1'))
+      )
+      if (
+        (
+          (
+            guests_report.guests | default([])
+            | selectattr('vmid', 'equalto', item.vmid)
+            | map(attribute='current_node')
+            | first
+          ) | default(item.default_node | default('pve1'))
+        ) in online_pve_nodes
+      )
+      else 'localhost'
+    }}
+  become: >-
+    {{
+      (
+        (
+          guests_report.guests | default([])
+          | selectattr('vmid', 'equalto', item.vmid)
+          | map(attribute='current_node')
+          | first
+        ) | default(item.default_node | default('pve1'))
+      ) in online_pve_nodes
+    }}
+  loop: "{{ monitored_web_guests | default([]) }}"
+  register: raw_ct_checks
+  changed_when: false
+
+- name: "Sonde 7 - Enregistrement du rapport des invites Web"
+  ansible.builtin.set_fact:
+    web_guests_report: >-
+      {{
+        raw_ct_checks.results | default([])
+        | map(attribute='stdout')
+        | map('from_json')
+        | list
+      }}

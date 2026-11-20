@@ -1,0 +1,17 @@
+[Unit]
+Description=Proxmox VE Daily 07:00 AM Replication and Backup Maintenance
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=ansible
+Group=ansible
+WorkingDirectory=/home/ansible/pve-controller
+Environment="HOME=/home/ansible"
+Environment="PYTHONUNBUFFERED=1"
+Environment="ANSIBLE_FORCE_COLOR=0"
+Environment="PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+ExecStart=/home/ansible/pve-controller/scripts/daily_maintenance.bash
+NoNewPrivileges=true
+ProtectSystem=full

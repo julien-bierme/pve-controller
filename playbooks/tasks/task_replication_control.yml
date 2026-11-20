@@ -1,0 +1,128 @@
+---
+- name: "Replication - Verification du parametre repl_action"
+  ansible.builtin.assert:
+    that:
+      - repl_action in ['enable', 'disable', 'sync']
+    fail_msg: "Action pvesr invalide (attendu: enable, disable ou sync)"
+
+- name: "Replication - Nettoyage des verrous orphelins"
+  ansible.builtin.include_tasks: task_wait_and_unlock.yml
+
+- name: "Replication - Rafraichissement des sondes"
+  ansible.builtin.include_tasks: run_all_checks.yml
+
+- name: "Replication - Verification du Quorum et de /etc/pve en ecriture"
+  ansible.builtin.assert:
+    that:
+      - quorum_report.quorate | bool
+      - quorum_report.pmxcfs_writable | bool
+    fail_msg: "Action pvesr refusee : Quorum inactif ou /etc/pve en RO."
+
+- name: "Replication - Exigence des 2 noeuds allumes pour enable ou sync"
+  ansible.builtin.assert:
+    that:
+      - reachability_report.online_count == 2
+    fail_msg: "Les 2 noeuds (pve1 et pve2) doivent etre allumes pour repliquer."
+  when: repl_action in ['enable', 'sync']
+
+- name: "Replication (Disable 1) - Arret de pvesr.timer sur les noeuds en ligne"
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: "systemctl stop pvesr.timer 2>/dev/null || true"
+  delegate_to: "{{ item }}"
+  become: true
+  loop: "{{ online_pve_nodes }}"
+  when: repl_action == 'disable'
+  changed_when: false
+
+- name: "Replication (Disable 2) - Suspension des jobs pvesr configures"
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      JOBS=$(pvesh get /cluster/replication --output-format json \
+        2>/dev/null | jq -r '.[] | select((.disable // 0) == 0) | .id')
+      for JOB_ID in $JOBS
+      do
+        pvesr disable "$JOB_ID"
+      done
+  delegate_to: "{{ first_online_node | default('localhost', true) }}"
+  become: true
+  when:
+    - repl_action == 'disable'
+    - replication_report.jobs_enabled > 0
+  changed_when: true
+
+- name: "Replication (Enable 1) - Reactivation des jobs pvesr configures"
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      JOBS=$(pvesh get /cluster/replication --output-format json \
+        2>/dev/null | jq -r '.[] | select((.disable // 0) == 1) | .id')
+      for JOB_ID in $JOBS
+      do
+        pvesr enable "$JOB_ID"
+      done
+  delegate_to: "{{ first_online_node | default('localhost', true) }}"
+  become: true
+  when:
+    - repl_action == 'enable'
+    - replication_report.jobs_disabled > 0
+  changed_when: true
+
+- name: "Replication (Sync) - Execution immediate des jobs pvesr configures"
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      LOCAL_NODE=$(hostname)
+      systemctl stop pvesr.timer 2>/dev/null || true
+
+      JOBS_JSON=$(pvesh get /cluster/replication --output-format json \
+        2>/dev/null || echo "[]")
+
+      for ROW in $(echo "$JOBS_JSON" | jq -c '.[] | select((.disable // 0) == 0)')
+      do
+        JOB_ID=$(echo "$ROW" | jq -r '.id')
+        VMID=$(echo "$ROW" | jq -r '.guest')
+        TARGET=$(echo "$ROW" | jq -r '.target')
+
+        if [ -f "/etc/pve/nodes/$LOCAL_NODE/lxc/$VMID.conf" ] \
+          || [ -f "/etc/pve/nodes/$LOCAL_NODE/qemu-server/$VMID.conf" ]
+        then
+          if [ "$TARGET" != "$LOCAL_NODE" ]
+          then
+            if [ "{{ force_mode | default('false') }}" = "true" ]
+            then
+              pvesr run --id "$JOB_ID" || true
+            else
+              pvesr run --id "$JOB_ID"
+            fi
+          fi
+        fi
+      done
+
+      systemctl start pvesr.timer 2>/dev/null || true
+  delegate_to: "{{ item }}"
+  become: true
+  loop: "{{ online_pve_nodes }}"
+  when:
+    - repl_action in ['enable', 'sync']
+  changed_when: true
+
+- name: "Replication - Rafraichissement de la sonde de replication"
+  ansible.builtin.include_tasks: ../checks/check_replication.yml
+
+- name: "Replication - Verification de l'absence d'erreur (sauf si --force)"
+  ansible.builtin.assert:
+    that:
+      - (force_mode | default(false) | bool) or (replication_report.active_syncs == 0)
+      - >-
+        (force_mode | default(false) | bool)
+        or (repl_action == 'disable' and replication_report.jobs_enabled == 0)
+        or (
+          repl_action in ['enable', 'sync']
+          and (replication_report.replication_healthy | bool)
+        )
+    fail_msg: >-
+      Blocage Replication ZFS ({{ repl_action }}) :
+      {{ replication_report.blocking_reasons | join(' | ') }}
+      (Utilisez --force pour ignorer une erreur de replication non critique).

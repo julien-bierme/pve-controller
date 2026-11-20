@@ -1,0 +1,302 @@
+---
+- name: "Maintenance quotidienne generique (Reveil, Replication ZFS & Backups)"
+  hosts: localhost
+  gather_facts: false
+  vars:
+    force_all_jobs: "false"
+    mode_state_file: "/home/ansible/pve-controller/state/current_mode.json"
+  tasks:
+    - name: "Lecture du mode actif avant la maintenance"
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: |
+          if [ -f "{{ mode_state_file }}" ]
+          then
+            cat "{{ mode_state_file }}"
+          else
+            echo '{"active_mode":"eco_plus","allow_quorum_loss_used":true}'
+          fi
+      register: saved_mode_raw
+      changed_when: false
+
+    - name: "Enregistrement du mode initial en memoire"
+      ansible.builtin.set_fact:
+        initial_mode: "{{ (saved_mode_raw.stdout | from_json).active_mode | default('eco_plus') }}"
+        initial_allow_quorum: "{{ (saved_mode_raw.stdout | from_json).allow_quorum_loss_used | default(true) }}"
+
+    - name: "Sortie si le mode actuel n'est pas concerne (sauf si --force)"
+      ansible.builtin.meta: end_play
+      when:
+        - initial_mode not in (daily_maintenance_modes | default(['eco_plus', 'eco', 'pve1', 'pve2']))
+        - not (force_all_jobs | bool)
+
+    - name: "Mise a jour du timestamp d'action pour bloquer eco_idle_watcher"
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: |
+          date +%s > "{{ controller_action_ts_file }}"
+          echo "0" > "{{ controller_base_dir }}/state/idle_strikes_pve1"
+          echo "0" > "{{ controller_base_dir }}/state/idle_strikes_pve2"
+      changed_when: false
+
+    - name: "Etape 1 - Reveil des 2 serveurs Proxmox (pve1 et pve2)"
+      ansible.builtin.include_tasks: ../tasks/task_wake_nodes.yml
+      vars:
+        wake_target: "all"
+
+    - name: "Etape 2 - Audit complet du cluster apres reveil des 2 noeuds"
+      ansible.builtin.include_tasks: ../tasks/run_all_checks.yml
+
+    - name: "Etape 2b - Desarmement temporaire HA si active"
+      ansible.builtin.include_tasks: ../tasks/task_ha_control.yml
+      vars:
+        ha_action: "disable"
+      when: not (ha_report.safe_to_shutdown_nodes | bool)
+
+    - name: "Etape 3a - Verification de la direction et activation des jobs pvesr"
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: |
+          systemctl stop pvesr.timer 2>/dev/null || true
+          CFG_JOBS=$(pvesh get /cluster/replication --output-format json 2>/dev/null || echo "[]")
+          VMS_JSON=$(pvesh get /cluster/resources --type vm --output-format json 2>/dev/null || echo "[]")
+
+          for ROW in $(echo "$CFG_JOBS" | jq -c '.[]')
+          do
+            JOB_ID=$(echo "$ROW" | jq -r '.id')
+            VMID=$(echo "$ROW" | jq -r '.guest')
+            TARGET=$(echo "$ROW" | jq -r '.target')
+            SCHED=$(echo "$ROW" | jq -r '.schedule // "*/30"')
+
+            CURR_NODE=$(echo "$VMS_JSON" \
+              | jq -r --arg id "$VMID" '.[] | select((.vmid|tostring)==$id) | .node')
+            [ -z "$CURR_NODE" ] && continue
+
+            OTHER_NODE="pve2"
+            [ "$CURR_NODE" = "pve2" ] && OTHER_NODE="pve1"
+
+            if [ "$TARGET" = "$CURR_NODE" ]
+            then
+              pvesh delete "/cluster/replication/$JOB_ID" 2>/dev/null || true
+              pvesr create-local-job "$JOB_ID" "$OTHER_NODE" --schedule "$SCHED"
+            else
+              pvesr enable "$JOB_ID" 2>/dev/null || true
+            fi
+          done
+      delegate_to: pve1
+      become: true
+      changed_when: true
+
+    - name: "Etape 3b - Execution des replications ZFS (pvesr run) sur chaque noeud"
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: |
+          LOCAL_NODE=$(hostname)
+          MAX_AGE={{ daily_repl_max_age_sec | default(43200) }}
+          FORCE="{{ force_all_jobs | lower }}"
+          NOW=$(date +%s)
+
+          systemctl stop pvesr.timer 2>/dev/null || true
+          REPL_LIST=$(pvesh get /nodes/$LOCAL_NODE/replication --output-format json 2>/dev/null || echo "[]")
+
+          for ROW in $(echo "$REPL_LIST" | jq -c '.[] | select((.disable // 0) == 0)')
+          do
+            JOB_ID=$(echo "$ROW" | jq -r '.id')
+            VMID=$(echo "$ROW" | jq -r '.guest')
+            TARGET=$(echo "$ROW" | jq -r '.target')
+            LAST_SYNC=$(echo "$ROW" | jq -r '.last_sync // 0')
+            [ -z "$LAST_SYNC" ] && LAST_SYNC=0
+
+            if [ -f "/etc/pve/nodes/$LOCAL_NODE/lxc/$VMID.conf" ] \
+              || [ -f "/etc/pve/nodes/$LOCAL_NODE/qemu-server/$VMID.conf" ]
+            then
+              AGE=$((NOW - LAST_SYNC))
+              if [ "$FORCE" = "true" ] || [ "$AGE" -ge "$MAX_AGE" ] || [ "$LAST_SYNC" -eq 0 ]
+              then
+                echo "[REPLICATION] Synchronisation du job $JOB_ID ($LOCAL_NODE -> $TARGET)..."
+                pvesr run --id "$JOB_ID"
+              else
+                echo "[REPLICATION] Job $JOB_ID deja recent (${AGE}s)."
+              fi
+            fi
+          done
+      delegate_to: "{{ item }}"
+      become: true
+      loop:
+        - pve1
+        - pve2
+      changed_when: true
+
+    - name: "Etape 4 - Attente si un backup automatique (repeat-missed) est en cours"
+      ansible.builtin.include_tasks: ../tasks/task_wait_and_unlock.yml
+
+    - name: "Etape 5a - Construction du plan de sauvegarde quotidien (vzdump)"
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: |
+          MAX_BKP_AGE={{ daily_backup_max_age_sec | default(64800) }}
+          FORCE="{{ force_all_jobs | lower }}"
+          NOW=$(date +%s)
+
+          BKP_JOBS=$(pvesh get /cluster/backup --output-format json 2>/dev/null || echo "[]")
+          TASKS_JSON=$(pvesh get /cluster/tasks --output-format json 2>/dev/null || echo "[]")
+          STORAGES_JSON=$(pvesh get /cluster/resources --type storage --output-format json 2>/dev/null || echo "[]")
+          VMS_JSON=$(pvesh get /cluster/resources --type vm --output-format json 2>/dev/null || echo "[]")
+
+          PLAN="[]"
+
+          for JOB in $(echo "$BKP_JOBS" | jq -c '.[] | select((.enabled // 1) == 1 or .enabled == true)')
+          do
+            STORAGE=$(echo "$JOB" | jq -r '.storage // "local"')
+            MODE_BKP=$(echo "$JOB" | jq -r '.mode // "snapshot"')
+            COMPRESS=$(echo "$JOB" | jq -r '.compress // "zstd"')
+            ALL_FLAG=$(echo "$JOB" | jq -r '.all // 0')
+            VMID_RAW=$(echo "$JOB" | jq -r '.vmid // ""' | tr ',' ' ')
+            JOB_NODE=$(echo "$JOB" | jq -r '.node // ""')
+
+            if [ "$ALL_FLAG" = "1" ] || [ "$ALL_FLAG" = "true" ] || [ -z "$VMID_RAW" ]
+            then
+              VMID_LIST=$(echo "$VMS_JSON" | jq -r '.[] | select((.template // 0)==0) | .vmid')
+            else
+              VMID_LIST="$VMID_RAW"
+            fi
+
+            VALID_NODES=$(echo "$STORAGES_JSON" \
+              | jq -r --arg st "$STORAGE" '.[] | select(.storage==$st and .status=="available") | .node')
+
+            for VMID in $VMID_LIST
+            do
+              LAST_END=$(echo "$TASKS_JSON" | jq -r \
+                --arg id "$VMID" \
+                '[.[] | select(.type=="vzdump" and .status=="OK" and ((.id|tostring)==$id or (.id // "")=="")) | (.endtime // 0)] | max // 0')
+              [ -z "$LAST_END" ] && LAST_END=0
+
+              AGE_BKP=$((NOW - LAST_END))
+              if [ "$FORCE" != "true" ] && [ "$LAST_END" -gt 0 ] && [ "$AGE_BKP" -lt "$MAX_BKP_AGE" ]
+              then
+                continue
+              fi
+
+              G_INFO=$(echo "$VMS_JSON" | jq -c --arg id "$VMID" '.[] | select((.vmid|tostring)==$id)')
+              [ -z "$G_INFO" ] && continue
+
+              CURR_NODE=$(echo "$G_INFO" | jq -r '.node')
+              G_TYPE=$(echo "$G_INFO" | jq -r '.type')
+              G_STATUS=$(echo "$G_INFO" | jq -r '.status')
+
+              EXEC_NODE="$CURR_NODE"
+              if [ -n "$JOB_NODE" ] && [ "$JOB_NODE" != "null" ]
+              then
+                EXEC_NODE="$JOB_NODE"
+              elif ! echo "$VALID_NODES" | grep -qw "$CURR_NODE"
+              then
+                FIRST_ST=$(echo "$VALID_NODES" | head -n 1)
+                [ -n "$FIRST_ST" ] && EXEC_NODE="$FIRST_ST"
+              fi
+
+              PLAN=$(echo "$PLAN" | jq \
+                --arg vmid "$VMID" \
+                --arg type "$G_TYPE" \
+                --arg status "$G_STATUS" \
+                --arg src "$CURR_NODE" \
+                --arg exec "$EXEC_NODE" \
+                --arg st "$STORAGE" \
+                --arg md "$MODE_BKP" \
+                --arg cmp "$COMPRESS" \
+                '. + [{
+                  vmid: $vmid,
+                  type: $type,
+                  status: $status,
+                  source_node: $src,
+                  exec_node: $exec,
+                  need_migration: ($src != $exec),
+                  storage: $st,
+                  mode: $md,
+                  compress: $cmp
+                }]')
+            done
+          done
+
+          echo "$PLAN"
+      delegate_to: pve1
+      become: true
+      register: raw_backup_plan
+      changed_when: false
+
+    - name: "Etape 5b - Enregistrement de la liste des backups a executer"
+      ansible.builtin.set_fact:
+        planned_backups: "{{ raw_backup_plan.stdout | from_json }}"
+
+    - name: "Etape 5c - Migration pre-backup si le stockage est sur l'autre noeud"
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: |
+          if [ "{{ item.type }}" = "lxc" ]
+          then
+            if [ "{{ item.status }}" = "running" ]
+            then
+              pct migrate {{ item.vmid }} {{ item.exec_node }} --restart 1
+            else
+              pct migrate {{ item.vmid }} {{ item.exec_node }}
+            fi
+          else
+            if [ "{{ item.status }}" = "running" ]
+            then
+              qm migrate {{ item.vmid }} {{ item.exec_node }} --online 1 --with-local-disks 1
+            else
+              qm migrate {{ item.vmid }} {{ item.exec_node }}
+            fi
+          fi
+      delegate_to: "{{ item.source_node }}"
+      become: true
+      loop: "{{ planned_backups }}"
+      when: item.need_migration | bool
+      changed_when: true
+
+    - name: "Etape 5d - Execution de la sauvegarde vzdump sur le noeud cible"
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: |
+          vzdump {{ item.vmid }} \
+            --storage {{ item.storage }} \
+            --mode {{ item.mode }} \
+            --compress {{ item.compress }} \
+            --remove 0
+      delegate_to: "{{ item.exec_node }}"
+      become: true
+      loop: "{{ planned_backups }}"
+      changed_when: true
+
+    - name: "Etape 5e - Retour de l'invite sur son noeud initial apres backup"
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: |
+          if [ "{{ item.type }}" = "lxc" ]
+          then
+            if [ "{{ item.status }}" = "running" ]
+            then
+              pct migrate {{ item.vmid }} {{ item.source_node }} --restart 1
+            else
+              pct migrate {{ item.vmid }} {{ item.source_node }}
+            fi
+          else
+            if [ "{{ item.status }}" = "running" ]
+            then
+              qm migrate {{ item.vmid }} {{ item.source_node }} --online 1 --with-local-disks 1
+            else
+              qm migrate {{ item.vmid }} {{ item.source_node }}
+            fi
+          fi
+      delegate_to: "{{ item.exec_node }}"
+      become: true
+      loop: "{{ planned_backups }}"
+      when: item.need_migration | bool
+      changed_when: true
+
+    - name: "Etape 6 - Restauration du mode initial ({{ initial_mode }}) apres maintenance"
+      ansible.builtin.include_tasks: switch_mode_tasks.yml
+      vars:
+        target_mode: "{{ initial_mode }}"
+        stop_non_onboot: "false"
+        allow_quorum_loss: "{{ initial_allow_quorum | string | lower }}"
+        force_mode: "true"

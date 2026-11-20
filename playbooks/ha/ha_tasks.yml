@@ -1,0 +1,138 @@
+---
+- name: "Action HA Disable 1 - Passage des ressources HA en state=ignored"
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      SIDS=$(pvesh get /cluster/ha/resources --output-format json \
+        2>/dev/null \
+        | jq -r '.[] | select((.state // "started") != "ignored") | .sid')
+      for SID in $SIDS
+      do
+        pvesh set "/cluster/ha/resources/$SID" -state ignored
+      done
+  delegate_to: "{{ first_online_node }}"
+  become: true
+  when:
+    - ha_action == 'disable'
+    - ha_report.resources_configured > 0
+  changed_when: true
+
+- name: "Action HA Disable 2 - Attente que le CRM relache tous les services HA"
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      ACTIVE_SRV=$(pvesh get /cluster/ha/status/current \
+        --output-format json 2>/dev/null \
+        | jq '[
+            .[]
+            | select(.type == "service")
+            | select(
+                (.crm_state // .state // "")
+                | test("started|migrate|relocate|fence|recovery|request_stop|request_start|freeze|error")
+              )
+          ] | length')
+      [ "${ACTIVE_SRV:-1}" -eq 0 ]
+  delegate_to: "{{ first_online_node }}"
+  become: true
+  register: crm_release_wait
+  retries: 15
+  delay: 2
+  until: crm_release_wait.rc == 0
+  when: ha_action == 'disable'
+  changed_when: false
+
+- name: "Action HA Disable 3 - Rafraichissement de la sonde HA"
+  ansible.builtin.include_tasks: ../checks/check_ha.yml
+  when: ha_action == 'disable'
+
+- name: "Action HA Disable 4 - Desarmement propre des LRM restes actifs a vide"
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      systemctl restart pve-ha-lrm
+  delegate_to: "{{ item }}"
+  become: true
+  loop: "{{ ha_report.lrm_stuck_active_nodes }}"
+  when:
+    - ha_action == 'disable'
+    - ha_report.ha_resources_disarmed | bool
+    - ha_report.lrm_stuck_active_nodes | length > 0
+  changed_when: true
+
+- name: "Action HA Disable 5 - Remise en idle du CRM si ressources desarmees"
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      systemctl restart pve-ha-crm
+  delegate_to: "{{ item }}"
+  become: true
+  loop: "{{ online_pve_nodes }}"
+  when:
+    - ha_action == 'disable'
+    - ha_report.ha_resources_disarmed | bool
+    - not (ha_report.crm_status | regex_search('idle|wait_for_quorum'))
+  changed_when: true
+
+- name: "Action HA Disable 6 - Attente du retour en watchdog standby sur les LRM"
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      ST=$(pvesh get /cluster/ha/status/current \
+        --output-format json 2>/dev/null || echo "[]")
+      BAD=$(echo "$ST" | jq '[
+        .[]
+        | select(.type == "lrm")
+        | select((.state // .status // "") | test("active|lost_agent_lock"))
+      ] | length')
+      [ "${BAD:-1}" -eq 0 ]
+  delegate_to: "{{ first_online_node }}"
+  become: true
+  register: lrm_standby_wait
+  retries: 15
+  delay: 2
+  until: lrm_standby_wait.rc == 0
+  when: ha_action == 'disable'
+  changed_when: false
+
+- name: "Action HA Enable 1 - Enregistrement des VM/CT profile-ha et activation"
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      TAGGED_GUESTS='{{
+        guests_report.guests
+        | selectattr("tags", "contains", "profile-ha")
+        | list | to_json
+      }}'
+      EXISTING_RES=$(pvesh get /cluster/ha/resources \
+        --output-format json 2>/dev/null || echo "[]")
+
+      for ROW in $(echo "$TAGGED_GUESTS" | jq -c '.[]')
+      do
+        VMID=$(echo "$ROW" | jq -r '.vmid')
+        TYPE=$(echo "$ROW" | jq -r '.type')
+        PREFIX="vm"
+        [ "$TYPE" = "lxc" ] && PREFIX="ct"
+        SID="$PREFIX:$VMID"
+
+        EXISTS=$(echo "$EXISTING_RES" \
+          | jq --arg s "$SID" '[.[] | select(.sid == $s)] | length')
+        if [ "$EXISTS" -eq 0 ]
+        then
+          pvesh create /cluster/ha/resources \
+            -sid "$SID" -state started -max_restart 2 -max_relocate 1
+        fi
+      done
+
+      ALL_SIDS=$(pvesh get /cluster/ha/resources \
+        --output-format json 2>/dev/null | jq -r '.[].sid')
+      for SID in $ALL_SIDS
+      do
+        pvesh set "/cluster/ha/resources/$SID" -state started
+      done
+  delegate_to: "{{ first_online_node }}"
+  become: true
+  when: ha_action == 'enable'
+  changed_when: true
+
+- name: "Post-check HA - Rafraichissement de la sonde HA"
+  ansible.builtin.include_tasks: ../checks/check_ha.yml

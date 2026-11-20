@@ -1,0 +1,57 @@
+---
+# ==============================================================================
+# Configuration generique Ceph (compatible 2 ou N noeuds, multi-disques)
+# ==============================================================================
+
+# Mettre a false pour desactiver completement Ceph dans l'orchestrateur
+ceph_enabled: true
+
+# Reseau Ceph (public et cluster ; peuvent etre identiques sur un homelab)
+ceph_public_network: "192.168.X.0/24"
+ceph_cluster_network: "192.168.X.0/24"
+
+# Stockage Ceph RBD (nom du pool ET de l'ID de stockage Proxmox)
+ceph_pool_name: "CEPH_POOL_NAME"
+ceph_pool_size: 2
+ceph_pool_min_size: 1
+
+# Stockage local ZFS utilise dans les 6 autres modes (hors CEPH)
+ceph_fallback_local_storage: "STORAGE_NAME"
+
+# Politique de deplacement automatique des disques lors de l'entree en mode CEPH :
+# - "ha"     : deplace et coupe pvesr uniquement pour les CT/VM configures en HA
+# - "all"    : deplace tous les CT/VM non-templates vers Ceph
+# - "tagged" : deplace uniquement les CT/VM ayant le tag 'ceph'
+# - "none"   : demarre/arrete Ceph sans deplacer automatiquement les disques
+ceph_storage_migration_policy: "ha"
+ceph_storage_tag: "ceph"
+
+# Mise en veille (hdparm -y) des disques mecaniques Ceph quand Ceph est arrete
+# (ignore automatiquement les SSD/NVMe)
+ceph_spindown_hdd_when_stopped: true
+
+# true  : migre uniquement rootfs (LXC) ou le disque de boot (VM) vers Ceph
+#         et laisse les mountpoints (mp*) / disques secondaires sur ZFS
+# false : migre tous les disques presents sur ceph_fallback_local_storage
+ceph_migrate_rootfs_only: true
+
+# Disques de boot VM testes par ordre de priorite si 'boot: order=...' est absent
+ceph_vm_boot_disk_candidates:
+  - "scsi0"
+  - "virtio0"
+  - "sata0"
+  - "ide0"
+
+# Inventaire des noeuds Ceph et de leurs disques OSD (/dev/disk/by-id/...)
+# Remplace les chemins ci-dessous apres l'etape 2.1
+ceph_nodes:
+  pve1:
+    is_mon: true
+    is_mgr: true
+    osd_disks:
+      - "/dev/disk/by-id/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+  pve2:
+    is_mon: true
+    is_mgr: true
+    osd_disks:
+      - "/dev/disk/by-id/yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy"

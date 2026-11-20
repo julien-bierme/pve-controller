@@ -1,0 +1,33 @@
+---
+# Inventaire declaratif des CT/VM Web (Acces rapide + Sonde Idle)
+# Exemple pour un cloud prive
+monitored_web_guests:
+  - vmid: 100
+    name: "NOM_CT"
+    description: "Nextcloud, Vaultwarden, Syncthing"
+    type: "lxc"
+    ip: "192.168.V.1"
+    web_url: "https://exemple.net"
+    web_port: 443
+    default_node: "pve1"
+    auto_stop_when_idle: true
+    min_uptime_sec: 900
+    checks:
+      check_ssh_sessions: true
+      check_nginx_recent_sec: 300
+      check_net_kbps_threshold: 20
+      check_established_ports: []
+      check_admin_processes:
+        - "apt"
+        - "apt-get"
+        - "dpkg"
+        - "yunohost"
+        - "tar"
+        - "gzip"
+        - "zstd"
+        - "rsync"
+        - "borg"
+        - "restic"
+        - "mysqldump"
+      ignore_nginx_patterns: "(/status\\.php|/cron\\.php|favicon\\.ico)"
+      custom_busy_cmd: ""

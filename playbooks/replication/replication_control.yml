@@ -1,0 +1,12 @@
+---
+- name: "Module E - Controle et verification de la replication ZFS (pvesr)"
+  hosts: localhost
+  gather_facts: false
+  vars:
+    repl_action: ""
+  tasks:
+    - name: "Execution de la brique de replication ZFS"
+      ansible.builtin.include_tasks: ../tasks/task_replication_control.yml
+
+    - name: "Audit global post-replication"
+      ansible.builtin.include_tasks: ../tasks/run_all_checks.yml

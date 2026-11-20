@@ -1,0 +1,13 @@
+---
+- name: "Module H - Orchestrateur maitre de changement de mode Proxmox VE"
+  hosts: localhost
+  gather_facts: false
+  vars:
+    target_mode: ""
+    stop_non_onboot: "true"
+    allow_quorum_loss: "false"
+    force_mode: "false"
+    mode_state_file: "/home/ansible/pve-controller/state/current_mode.json"
+  tasks:
+    - name: "Execution de la sequence complete de bascule de mode"
+      ansible.builtin.include_tasks: switch_mode_tasks.yml

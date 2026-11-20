@@ -1,0 +1,228 @@
+---
+- name: "Installation initiale et generique de Ceph sur le cluster Proxmox VE"
+  hosts: localhost
+  gather_facts: false
+  vars:
+    wipe_disks: false
+    ceph_repo_type: "no-subscription"
+  tasks:
+    - name: "Phase 0 - Verification que Ceph est active et configure dans ceph.yml"
+      ansible.builtin.assert:
+        that:
+          - ceph_enabled | default(false) | bool
+          - (ceph_nodes | default({}) | length) >= 2
+          - (ceph_pool_name | default('')) != ''
+        fail_msg: "Verifiez ceph_enabled, ceph_nodes et ceph_pool_name dans inventory/group_vars/all/ceph.yml."
+
+    - name: "Phase 0b - Determination du noeud primaire d'initialisation Ceph"
+      ansible.builtin.set_fact:
+        ceph_node_list: "{{ ceph_nodes.keys() | list }}"
+        ceph_init_node: >-
+          {{
+            ceph_nodes | dict2items
+            | selectattr('value.is_mon', 'equalto', true)
+            | map(attribute='key')
+            | first
+          }}
+
+    - name: "Phase 1 - Reveil de tous les noeuds et verification du Quorum Proxmox"
+      ansible.builtin.include_tasks: tasks/task_wake_nodes.yml
+      vars:
+        wake_target: "all"
+
+    - name: "Phase 1b - Verification des disques OSD declares avant toute modification"
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: |
+          WIPE="{{ wipe_disks | bool | lower }}"
+          for DPATH in {{ (ceph_nodes[item].osd_disks | default([])) | join(' ') }}
+          do
+            if [ ! -e "$DPATH" ]
+            then
+              echo "ERREUR : disque introuvable sur $(hostname) : $DPATH" >&2
+              exit 1
+            fi
+
+            REAL_DEV=$(readlink -f "$DPATH")
+
+            # Deja un OSD Ceph (LVM ceph-* ou bluestore) -> OK, sera ignore plus loin
+            if pvs --noheadings -o vg_name "$REAL_DEV" 2>/dev/null | grep -q "ceph-"
+            then
+              continue
+            fi
+
+            HAS_PARTS=$(lsblk -nr -o TYPE "$REAL_DEV" | grep -c '^part$' || true)
+            HAS_FS=$(lsblk -nr -o FSTYPE "$REAL_DEV" | grep -cv '^$' || true)
+            IS_MOUNTED=$(lsblk -nr -o MOUNTPOINT "$REAL_DEV" | grep -cv '^$' || true)
+
+            if [ "$IS_MOUNTED" -gt 0 ]
+            then
+              echo "ERREUR CRITIQUE : $DPATH ($REAL_DEV) contient un point de montage actif !" >&2
+              exit 1
+            fi
+
+            if [ "$HAS_PARTS" -gt 0 ] || [ "$HAS_FS" -gt 0 ]
+            then
+              if [ "$WIPE" != "true" ]
+              then
+                echo "REFUS : $DPATH ($REAL_DEV) n'est pas vierge (parts=$HAS_PARTS, fs=$HAS_FS). Relancez avec -e wipe_disks=true apres verification." >&2
+                exit 1
+              fi
+            fi
+          done
+      delegate_to: "{{ item }}"
+      become: true
+      loop: "{{ ceph_node_list }}"
+      when: (ceph_nodes[item].osd_disks | default([]) | length) > 0
+      changed_when: false
+
+    - name: "Phase 2 - Installation des paquets Proxmox Ceph sur chaque noeud"
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: |
+          if dpkg -s ceph-mon ceph-osd ceph-mgr >/dev/null 2>&1
+          then
+            echo "Paquets Ceph deja installes sur $(hostname)."
+            exit 0
+          fi
+          DEBIAN_FRONTEND=noninteractive yes | pveceph install --repository "{{ ceph_repo_type }}"
+      delegate_to: "{{ item }}"
+      become: true
+      loop: "{{ ceph_node_list }}"
+      changed_when: true
+
+    - name: "Phase 3 - Initialisation de la configuration cluster Ceph sur {{ ceph_init_node }}"
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: |
+          if [ -f /etc/pve/ceph.conf ]
+          then
+            echo "/etc/pve/ceph.conf existe deja."
+            exit 0
+          fi
+          pveceph init \
+            --network "{{ ceph_public_network }}" \
+            --cluster-network "{{ ceph_cluster_network | default(ceph_public_network) }}"
+      delegate_to: "{{ ceph_init_node }}"
+      become: true
+      changed_when: true
+
+    - name: "Phase 4a - Creation des Monitors (MON) selon ceph.yml"
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: |
+          HOST_N=$(hostname)
+          if [ -d "/var/lib/ceph/mon/ceph-${HOST_N}" ]
+          then
+            systemctl start "ceph-mon@${HOST_N}" 2>/dev/null || true
+            exit 0
+          fi
+          pveceph mon create
+      delegate_to: "{{ item }}"
+      become: true
+      loop: "{{ ceph_node_list }}"
+      when: ceph_nodes[item].is_mon | default(false) | bool
+      changed_when: true
+
+    - name: "Phase 4b - Creation des Managers (MGR) selon ceph.yml"
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: |
+          HOST_N=$(hostname)
+          if [ -d "/var/lib/ceph/mgr/ceph-${HOST_N}" ]
+          then
+            systemctl start "ceph-mgr@${HOST_N}" 2>/dev/null || true
+            exit 0
+          fi
+          pveceph mgr create
+      delegate_to: "{{ item }}"
+      become: true
+      loop: "{{ ceph_node_list }}"
+      when: ceph_nodes[item].is_mgr | default(false) | bool
+      changed_when: true
+
+    - name: "Phase 5 - Creation des OSD sur les disques declares dans ceph.yml"
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: |
+          WIPE="{{ wipe_disks | bool | lower }}"
+          for DPATH in {{ (ceph_nodes[item].osd_disks | default([])) | join(' ') }}
+          do
+            REAL_DEV=$(readlink -f "$DPATH")
+            if pvs --noheadings -o vg_name "$REAL_DEV" 2>/dev/null | grep -q "ceph-"
+            then
+              echo "OSD deja present sur $DPATH ($REAL_DEV), ignore."
+              continue
+            fi
+
+            if [ "$WIPE" = "true" ]
+            then
+              sgdisk --zap-all "$REAL_DEV"
+              wipefs -a "$REAL_DEV"
+            fi
+
+            echo "Creation de l'OSD sur $DPATH ($REAL_DEV)..."
+            pveceph osd create "$REAL_DEV"
+          done
+      delegate_to: "{{ item }}"
+      become: true
+      loop: "{{ ceph_node_list }}"
+      when: (ceph_nodes[item].osd_disks | default([]) | length) > 0
+      changed_when: true
+
+    - name: "Phase 6 - Creation du pool RBD ({{ ceph_pool_name }}) et declaration Proxmox"
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: |
+          POOL="{{ ceph_pool_name }}"
+          SIZE="{{ ceph_pool_size | default(2) }}"
+          MIN_SIZE="{{ ceph_pool_min_size | default(1) }}"
+
+          if ! ceph osd pool ls 2>/dev/null | grep -qx "$POOL"
+          then
+            pveceph pool create "$POOL" \
+              --size "$SIZE" \
+              --min_size "$MIN_SIZE" \
+              --add_storages 1
+          else
+            ceph osd pool set "$POOL" size "$SIZE"
+            ceph osd pool set "$POOL" min_size "$MIN_SIZE"
+            if ! pvesm status 2>/dev/null | awk '{print $1}' | grep -qx "$POOL"
+            then
+              pvesm add rbd "$POOL" --pool "$POOL" --krbd 1 --content images,rootdir
+            fi
+          fi
+      delegate_to: "{{ ceph_init_node }}"
+      become: true
+      changed_when: true
+
+    - name: "Phase 7 - Attente de la sante du cluster Ceph (OSD up + HEALTH_OK/WARN)"
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: |
+          for I in $(seq 1 45)
+          do
+            ST=$(timeout 5 ceph status --format json 2>/dev/null || echo "{}")
+            NUM=$(echo "$ST" | jq -r '.osdmap.num_osds // 0')
+            UP=$(echo "$ST" | jq -r '.osdmap.num_up_osds // 0')
+            HEALTH=$(echo "$ST" | jq -r '.health.status // "HEALTH_ERR"')
+            if [ "$NUM" -gt 0 ] && [ "$UP" -eq "$NUM" ] && [ "$HEALTH" != "HEALTH_ERR" ]
+            then
+              ceph -s
+              exit 0
+            fi
+            sleep 2
+          done
+          ceph -s >&2
+          exit 1
+      delegate_to: "{{ ceph_init_node }}"
+      become: true
+      register: ceph_final_status
+      changed_when: false
+
+    - name: "Phase 8 - Audit global final de l'orchestrateur"
+      ansible.builtin.include_tasks: tasks/run_all_checks.yml
+
+    - name: "Resume de l'installation Ceph"
+      ansible.builtin.debug:
+        var: ceph_report

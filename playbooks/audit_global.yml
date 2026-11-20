@@ -1,0 +1,7 @@
+---
+- name: "Audit global de l'infrastructure Proxmox VE"
+  hosts: localhost
+  gather_facts: false
+  tasks:
+    - name: "Execution des 6 sondes et sauvegarde du rapport"
+      ansible.builtin.include_tasks: tasks/run_all_checks.yml

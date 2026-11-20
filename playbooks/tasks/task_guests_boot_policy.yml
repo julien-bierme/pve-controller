@@ -1,0 +1,88 @@
+---
+- name: "BootPolicy - Attente des taches et nettoyage des verrous orphelins"
+  ansible.builtin.include_tasks: task_wait_and_unlock.yml
+
+- name: "BootPolicy - Rafraichissement des sondes"
+  ansible.builtin.include_tasks: run_all_checks.yml
+
+- name: "BootPolicy - Verification du Quorum et de l'absence de verrous"
+  ansible.builtin.assert:
+    that:
+      - reachability_report.online_count >= 1
+      - quorum_report.quorate | bool
+      - quorum_report.pmxcfs_writable | bool
+      - guests_report.locked_guests_count == 0
+      - guests_report.active_tasks_count == 0
+    fail_msg: "Politique onboot refusee : Quorum inactif ou invite verrouille."
+
+- name: "BootPolicy - Tri des VM/CT a arreter (ordre inverse) et demarrer (ordre croissant)"
+  ansible.builtin.set_fact:
+    guests_to_stop: >-
+      {{
+        guests_report.guests
+        | selectattr('current_node', 'in', online_pve_nodes)
+        | selectattr('onboot', 'equalto', 0)
+        | selectattr('status', 'equalto', 'running')
+        | sort(attribute='startup_order', reverse=true)
+        | list
+      }}
+    guests_to_start: >-
+      {{
+        guests_report.guests
+        | selectattr('current_node', 'in', online_pve_nodes)
+        | selectattr('onboot', 'equalto', 1)
+        | selectattr('status', 'equalto', 'stopped')
+        | sort(attribute='startup_order')
+        | list
+      }}
+
+- name: "BootPolicy - Desarmement HA si un invite onboot=0 a arreter est en HA"
+  ansible.builtin.include_tasks: task_ha_control.yml
+  vars:
+    ha_action: "disable"
+  when:
+    - stop_non_onboot | default(true) | bool
+    - guests_to_stop | length > 0
+    - ha_report.resources_active > 0
+
+- name: "BootPolicy - Arret propre des VM/CT avec onboot=0 (avec --forceStop 1)"
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      TIMEOUT="{{ guest_shutdown_timeout_seconds | default(60) }}"
+      if [ "{{ item.type }}" = "lxc" ]
+      then
+        pct shutdown {{ item.vmid }} --timeout "$TIMEOUT" --forceStop 1 \
+          || pct stop {{ item.vmid }}
+      else
+        qm shutdown {{ item.vmid }} --timeout "$TIMEOUT" --forceStop 1 \
+          || qm stop {{ item.vmid }}
+      fi
+  delegate_to: "{{ item.current_node }}"
+  become: true
+  loop: "{{ guests_to_stop }}"
+  when:
+    - stop_non_onboot | default(true) | bool
+    - guests_to_stop | length > 0
+  changed_when: true
+
+- name: "BootPolicy - Demarrage ordonne des VM/CT avec onboot=1"
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      if [ "{{ item.type }}" = "lxc" ]
+      then
+        pct start {{ item.vmid }}
+      else
+        qm start {{ item.vmid }}
+      fi
+  delegate_to: "{{ item.current_node }}"
+  become: true
+  loop: "{{ guests_to_start }}"
+  when:
+    - start_onboot_guests | default(true) | bool
+    - guests_to_start | length > 0
+  changed_when: true
+
+- name: "BootPolicy - Verification finale de l'etat des invites"
+  ansible.builtin.include_tasks: ../checks/check_guests.yml

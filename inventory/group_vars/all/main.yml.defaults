@@ -1,0 +1,43 @@
+---
+# Parametres API Proxmox
+pve_api_user: "ansible@pam"
+pve_api_token_id: "xxxxxxxxxxxxxxx"
+pve_api_token_secret: "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+pve_api_port: 8006
+pve_validate_certs: false
+
+# Adresse IP du Raspberry Pi QDevice (port TCP 5403 corosync-qnetd)
+qdevice_host: "192.168.Y.1"
+qdevice_port: 5403
+
+# Autoriser automatiquement le repli en "pvecm expected 1" 
+auto_single_node_quorum_fallback: true
+
+# Temporisations et seuils de securite (en secondes)
+wol_timeout_seconds: 180
+task_wait_timeout_seconds: 120
+guest_shutdown_timeout_seconds: 60
+min_uptime_before_idle_sec: 900
+min_grace_after_action_sec: 900
+
+# Chemins d'etat sur le controleur
+controller_base_dir: "/home/ansible/pve-controller"
+controller_state_file: "/home/ansible/pve-controller/state/cluster_status.json"
+controller_mode_file: "/home/ansible/pve-controller/state/current_mode.json"
+controller_action_ts_file: "/home/ansible/pve-controller/state/last_action_epoch"
+
+# Parametres de la maintenance quotidienne (07h00)
+daily_maintenance_modes:
+  - "eco_plus"
+  - "eco"
+  - "pve1"
+  - "pve2"
+# Age maximum (en secondes) d'une replication ou d'un backup pour considerer
+# qu'il a deja ete fait aujourd'hui (ex: 43200s = 12h pour repl, 64800s = 18h pour backup)
+daily_repl_max_age_sec: 43200
+daily_backup_max_age_sec: 64800
+# Optionnel : VMID d'un serveur PBS virtuel et MAC (a venir) 
+pbs_wake_mac: ""
+pbs_wake_ip: ""
+pbs_guest_vmid: ""
+

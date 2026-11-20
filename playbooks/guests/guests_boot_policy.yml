@@ -1,0 +1,12 @@
+---
+- name: "Module D2 - Application de la politique onboot sur les VM et CT"
+  hosts: localhost
+  gather_facts: false
+  vars:
+    stop_non_onboot: "true"
+  tasks:
+    - name: "Execution de la brique onboot"
+      ansible.builtin.include_tasks: ../tasks/task_guests_boot_policy.yml
+
+    - name: "Audit global post-onboot"
+      ansible.builtin.include_tasks: ../tasks/run_all_checks.yml

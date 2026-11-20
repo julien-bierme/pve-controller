@@ -1,0 +1,309 @@
+---
+- name: "Storage Move - Verification du parametre storage_direction"
+  ansible.builtin.assert:
+    that:
+      - storage_direction in ['to_ceph', 'to_local']
+    fail_msg: "Parametre storage_direction invalide (attendu: to_ceph ou to_local)"
+
+- name: "Storage Move - Rafraichissement des sondes Invites et Ceph"
+  ansible.builtin.include_tasks: ../checks/check_guests.yml
+
+- name: "Storage Move - Rafraichissement Sonde 9"
+  ansible.builtin.include_tasks: ../checks/check_ceph.yml
+
+- name: "Storage Move (to_local) - Lecture de state/ceph_saved_repl.json"
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      if [ -f "{{ controller_base_dir }}/state/ceph_saved_repl.json" ]
+      then
+        cat "{{ controller_base_dir }}/state/ceph_saved_repl.json"
+      else
+        echo "[]"
+      fi
+  register: restore_repl_raw
+  changed_when: false
+  when:
+    - ceph_enabled | default(false) | bool
+    - storage_direction == 'to_local'
+
+- name: "Storage Move - Deplacement des volumes et gestion ciblee de replicate=0 / pvesr"
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      set -e
+      VMID="{{ item.vmid }}"
+      G_TYPE="{{ item.type }}"
+      G_STATUS="{{ item.status }}"
+      DIR="{{ storage_direction }}"
+      CEPH_ST="{{ ceph_pool_name | default('ceph-rbd') }}"
+      LOCAL_ST="{{ ceph_fallback_local_storage | default('zfs-ssd-fast') }}"
+      POLICY="{{ ceph_storage_migration_policy | default('ha') }}"
+      TAG_REQ="{{ ceph_storage_tag | default('ceph') }}"
+      ROOTFS_ONLY="{{ ceph_migrate_rootfs_only | default(true) | lower }}"
+      BOOT_CANDS="{{ (ceph_vm_boot_disk_candidates | default(['scsi0', 'virtio0', 'sata0', 'ide0'])) | join(' ') }}"
+      RESTORE_JSON=$(echo "{{ (restore_repl_raw.stdout | default('[]')) | b64encode }}" | base64 -d)
+
+      if [ "$G_TYPE" = "lxc" ]
+      then
+        CONF="/etc/pve/nodes/$(hostname)/lxc/${VMID}.conf"
+      else
+        CONF="/etc/pve/nodes/$(hostname)/qemu-server/${VMID}.conf"
+      fi
+      [ -f "$CONF" ] || exit 0
+
+      if [ "$DIR" = "to_ceph" ]
+      then
+        [ "$POLICY" = "none" ] && exit 0
+        if [ "$POLICY" = "ha" ]
+        then
+          HA_VMIDS=$(pvesh get /cluster/ha/resources --output-format json 2>/dev/null \
+            | jq -r '.[].sid' | awk -F: '{print $2}' || true)
+          echo "$HA_VMIDS" | grep -qx "$VMID" || exit 0
+        elif [ "$POLICY" = "tagged" ]
+        then
+          grep -Eq "^tags:.*\b${TAG_REQ}\b" "$CONF" || exit 0
+        fi
+        SRC_ST="$LOCAL_ST"
+        DST_ST="$CEPH_ST"
+      else
+        SRC_ST="$CEPH_ST"
+        DST_ST="$LOCAL_ST"
+      fi
+
+      # --- 1. Selection des disques a deplacer ---
+      TARGET_VOLS=""
+      if [ "$G_TYPE" = "lxc" ]
+      then
+        if [ "$DIR" = "to_ceph" ] && [ "$ROOTFS_ONLY" = "true" ]
+        then
+          TARGET_VOLS=$(awk -F: -v st="$SRC_ST" '$1 == "rootfs" && $2 ~ ("^[[:space:]]*" st "[[:space:]]*$") {print $1}' "$CONF")
+        else
+          TARGET_VOLS=$(awk -F: -v st="$SRC_ST" '$1 ~ /^(rootfs|mp[0-9]+)$/ && $2 ~ ("^[[:space:]]*" st "[[:space:]]*$") {print $1}' "$CONF")
+        fi
+      else
+        if [ "$DIR" = "to_ceph" ] && [ "$ROOTFS_ONLY" = "true" ]
+        then
+          BOOT_DISK=""
+          ORDER_STR=$(awk -F'order=' '/^boot:/ {print $2; exit}' "$CONF" | cut -d',' -f1)
+          for DEV in $(echo "$ORDER_STR" | tr ';' ' ')
+          do
+            if echo "$DEV" | grep -Eq '^(scsi|virtio|sata|ide)[0-9]+$'
+            then
+              if grep -Eq "^${DEV}:" "$CONF" && ! grep -Eq "^${DEV}:.*media=cdrom" "$CONF"
+              then
+                BOOT_DISK="$DEV"
+                break
+              fi
+            fi
+          done
+          if [ -z "$BOOT_DISK" ]
+          then
+            for DEV in $BOOT_CANDS
+            do
+              if grep -Eq "^${DEV}:" "$CONF" && ! grep -Eq "^${DEV}:.*media=cdrom" "$CONF"
+              then
+                BOOT_DISK="$DEV"
+                break
+              fi
+            done
+          fi
+          if [ -n "$BOOT_DISK" ]
+          then
+            TARGET_VOLS=$(awk -F: -v d="$BOOT_DISK" -v st="$SRC_ST" '$1 == d && $2 ~ ("^[[:space:]]*" st "[[:space:]]*$") {print $1}' "$CONF")
+          fi
+        else
+          TARGET_VOLS=$(awk -F: -v st="$SRC_ST" '$1 ~ /^(scsi|virtio|sata|ide|efidisk|tpmstate)[0-9]+$/ && $2 ~ ("^[[:space:]]*" st "[[:space:]]*$") && $0 !~ /media=cdrom/ {print $1}' "$CONF")
+        fi
+      fi
+
+      [ -z "$TARGET_VOLS" ] && exit 0
+
+      # --- 2. Helpers pour basculer replicate=0/1 sur un volume ---
+      set_vol_replicate()
+      {
+        local VOL_K="$1"
+        local MODE_R="$2"
+        local CUR_VAL
+        CUR_VAL=$(awk -F': ' -v k="$VOL_K" '$1 == k {sub(/^[^:]+:[[:space:]]*/, ""); print; exit}' "$CONF")
+        [ -z "$CUR_VAL" ] && return 0
+        local CLEAN_VAL
+        CLEAN_VAL=$(echo "$CUR_VAL" | sed -E 's/,replicate=[01]//g')
+        local NEW_VAL="$CLEAN_VAL"
+        [ "$MODE_R" = "0" ] && NEW_VAL="${CLEAN_VAL},replicate=0"
+        if [ "$G_TYPE" = "lxc" ]
+        then
+          pct set "$VMID" "-${VOL_K}" "$NEW_VAL" >/dev/null
+        else
+          qm set "$VMID" "-${VOL_K}" "$NEW_VAL" >/dev/null
+        fi
+      }
+
+      # Arret propre des LXC avant modification rootfs/move-volume
+      WAS_RUN="false"
+      if [ "$G_TYPE" = "lxc" ] && [ "$G_STATUS" = "running" ]
+      then
+        WAS_RUN="true"
+        pct shutdown "$VMID" --timeout 60 --forceStop 1 || pct stop "$VMID"
+      fi
+
+      # --- 3. ALLER (ZFS -> Ceph) : gestion pvesr + replicate=0 ---
+      if [ "$DIR" = "to_ceph" ]
+      then
+        # Memoriser si replicate=0 existait deja avant la bascule
+        for VOL in $TARGET_VOLS
+        do
+          HAD_R0="false"
+          grep -Eq "^${VOL}:.*replicate=0" "$CONF" && HAD_R0="true"
+          if [ "$HAD_R0" = "false" ]
+          then
+            echo "SAVED_REPL:$(jq -nc --argjson v "$VMID" --arg t "$G_TYPE" --arg vol "$VOL" \
+              '{action: "clear_replicate_zero", guest: $v, type: $t, volume: $vol}')"
+          fi
+        done
+
+        # Verifier si l'invite possede des jobs pvesr
+        JOBS=$(pvesh get /cluster/replication --output-format json 2>/dev/null \
+          | jq -c --argjson v "$VMID" '[.[] | select((.guest|tonumber) == $v)]' || echo "[]")
+
+        if [ "$(echo "$JOBS" | jq 'length')" -gt 0 ]
+        then
+          # Compter s'il reste d'autres volumes ZFS replicables en dehors de TARGET_VOLS
+          OTHER_REPL=0
+          ALL_VOLS=$(awk -F: '$1 ~ /^(rootfs|mp[0-9]+|scsi[0-9]+|virtio[0-9]+|sata[0-9]+|ide[0-9]+|efidisk[0-9]+|tpmstate[0-9]+)$/ && $0 !~ /media=cdrom/ && $0 !~ /replicate=0/ {print $1}' "$CONF")
+          for OV in $ALL_VOLS
+          do
+            echo "$TARGET_VOLS" | grep -qx "$OV" && continue
+            grep -Eq "^${OV}:[[:space:]]*${CEPH_ST}:" "$CONF" && continue
+            OTHER_REPL=$((OTHER_REPL + 1))
+          done
+
+          if [ "$OTHER_REPL" -gt 0 ]
+          then
+            # Invite mixte : on garde le job pvesr pour mp*/autres disques et on exclut uniquement TARGET_VOLS
+            for VOL in $TARGET_VOLS
+            do
+              set_vol_replicate "$VOL" "0"
+            done
+            for JID in $(echo "$JOBS" | jq -r '.[].id')
+            do
+              echo "[REPL] Exclusion $TARGET_VOLS du job $JID (conservation des autres volumes ZFS)"
+              pvesr run --id "$JID" >/dev/null 2>&1 || true
+            done
+          else
+            # Invite 100% sur TARGET_VOLS : sauvegarde et suppression du job pvesr
+            for ROW in $(echo "$JOBS" | jq -c '.[]')
+            do
+              JID=$(echo "$ROW" | jq -r '.id')
+              SCHED=$(echo "$ROW" | jq -r '.schedule // "*/30"')
+              echo "SAVED_REPL:$(jq -nc --arg id "$JID" --argjson v "$VMID" --arg s "$SCHED" \
+                '{action: "recreate_job", id: $id, guest: $v, schedule: $s}')"
+              pvesh delete "/cluster/replication/$JID" 2>/dev/null || true
+              pvesr run --id "$JID" >/dev/null 2>&1 || true
+            done
+          fi
+        fi
+      fi
+
+      # --- 4. Deplacement effectif des volumes ---
+      for VOL in $TARGET_VOLS
+      do
+        echo "[STORAGE] ${G_TYPE^^} $VMID : $VOL ($SRC_ST -> $DST_ST)"
+        if [ "$G_TYPE" = "lxc" ]
+        then
+          pct move-volume "$VMID" "$VOL" "$DST_ST" --delete 1
+        else
+          qm move-disk "$VMID" "$VOL" "$DST_ST" --delete 1
+        fi
+
+        if [ "$DIR" = "to_ceph" ]
+        then
+          # Toujours desactiver la replication sur les disques places sur Ceph
+          set_vol_replicate "$VOL" "0"
+        else
+          # Au retour sur ZFS, retirer replicate=0 uniquement si on l'avait ajoute
+          SHOULD_CLEAR=$(echo "$RESTORE_JSON" | jq --argjson v "$VMID" --arg vol "$VOL" \
+            '[.[] | select(.action == "clear_replicate_zero" and .guest == $v and .volume == $vol)] | length')
+          if [ "${SHOULD_CLEAR:-0}" -gt 0 ]
+          then
+            set_vol_replicate "$VOL" "1"
+          fi
+        fi
+      done
+
+      if [ "$G_TYPE" = "lxc" ] && [ "$WAS_RUN" = "true" ]
+      then
+        pct start "$VMID"
+      fi
+  delegate_to: "{{ item.current_node }}"
+  become: true
+  loop: "{{ guests_report.guests | default([]) }}"
+  register: storage_move_results
+  when:
+    - ceph_enabled | default(false) | bool
+    - item.current_node in online_pve_nodes
+  changed_when: true
+
+- name: "Storage Move (to_ceph) - Sauvegarde de state/ceph_saved_repl.json"
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      EXISTING="[]"
+      if [ -f "{{ controller_base_dir }}/state/ceph_saved_repl.json" ]
+      then
+        EXISTING=$(cat "{{ controller_base_dir }}/state/ceph_saved_repl.json")
+      fi
+      NEW_ITEMS=$(echo "{{
+        storage_move_results.results | default([])
+        | selectattr('stdout_lines', 'defined')
+        | map(attribute='stdout_lines')
+        | flatten
+        | select('match', '^SAVED_REPL:')
+        | map('regex_replace', '^SAVED_REPL:', '')
+        | map('from_json')
+        | list | to_json | b64encode
+      }}" | base64 -d)
+      jq -n --argjson a "$EXISTING" --argjson b "$NEW_ITEMS" '($a + $b) | unique' \
+        > "{{ controller_base_dir }}/state/ceph_saved_repl.json"
+      chmod 600 "{{ controller_base_dir }}/state/ceph_saved_repl.json"
+  when:
+    - ceph_enabled | default(false) | bool
+    - storage_direction == 'to_ceph'
+  changed_when: true
+
+- name: "Storage Move (to_local) - Recreation des jobs pvesr supprimes apres retour ZFS"
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      SAVED=$(echo "{{ restore_repl_raw.stdout | default('[]') | b64encode }}" | base64 -d)
+      VMS_JSON=$(pvesh get /cluster/resources --type vm --output-format json 2>/dev/null || echo "[]")
+
+      for ROW in $(echo "$SAVED" | jq -c '.[] | select(.action == "recreate_job")')
+      do
+        JOB_ID=$(echo "$ROW" | jq -r '.id')
+        VMID=$(echo "$ROW" | jq -r '.guest')
+        SCHED=$(echo "$ROW" | jq -r '.schedule // "*/30"')
+
+        CURR_NODE=$(echo "$VMS_JSON" | jq -r --arg id "$VMID" '.[] | select((.vmid|tostring)==$id) | .node')
+        [ -z "$CURR_NODE" ] && continue
+
+        OTHER_NODE="pve2"
+        [ "$CURR_NODE" = "pve2" ] && OTHER_NODE="pve1"
+
+        pvesr create-local-job "$JOB_ID" "$OTHER_NODE" --schedule "$SCHED" 2>/dev/null || true
+      done
+  delegate_to: "{{ first_online_node | default('localhost', true) }}"
+  become: true
+  when:
+    - ceph_enabled | default(false) | bool
+    - storage_direction == 'to_local'
+    - (restore_repl_raw.stdout | default('[]') | from_json | selectattr('action', 'equalto', 'recreate_job') | list | length) > 0
+  changed_when: true
+
+- name: "Storage Move (to_local) - Nettoyage de state/ceph_saved_repl.json apres restauration"
+  ansible.builtin.file:
+    path: "{{ controller_base_dir }}/state/ceph_saved_repl.json"
+    state: absent
+  when:
+    - ceph_enabled | default(false) | bool
+    - storage_direction == 'to_local'

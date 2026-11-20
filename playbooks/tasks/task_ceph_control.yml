@@ -1,0 +1,146 @@
+---
+- name: "Ceph Control - Verification du parametre ceph_action"
+  ansible.builtin.assert:
+    that:
+      - ceph_action in ['start', 'stop']
+    fail_msg: "Parametre ceph_action invalide (attendu: start ou stop)"
+
+- name: "Ceph Start - Demarrage ordonne MON -> MGR -> OSD sur les noeuds Ceph"
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      systemctl enable ceph.target 2>/dev/null || true
+      if [ "{{ ceph_nodes[item].is_mon | default(false) | lower }}" = "true" ]
+      then
+        systemctl enable ceph-mon.target 2>/dev/null || true
+        systemctl start ceph-mon.target
+        sleep 2
+      fi
+      if [ "{{ ceph_nodes[item].is_mgr | default(false) | lower }}" = "true" ]
+      then
+        systemctl enable ceph-mgr.target 2>/dev/null || true
+        systemctl start ceph-mgr.target
+        sleep 1
+      fi
+      if [ "{{ ((ceph_nodes[item].osd_disks | default([]) | length) > 0) | lower }}" = "true" ]
+      then
+        systemctl enable ceph-osd.target 2>/dev/null || true
+        systemctl start ceph-osd.target
+      fi
+  delegate_to: "{{ item }}"
+  become: true
+  loop: "{{ ceph_nodes.keys() | list }}"
+  when:
+    - ceph_enabled | default(false) | bool
+    - ceph_action == 'start'
+  changed_when: true
+
+- name: "Ceph Start - Retrait des flags de maintenance et attente quorum + OSD up"
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      for I in $(seq 1 30)
+      do
+        if timeout 5 ceph -s >/dev/null 2>&1
+        then
+          break
+        fi
+        sleep 2
+      done
+
+      ceph osd unset noout 2>/dev/null || true
+      ceph osd unset norebalance 2>/dev/null || true
+      ceph osd unset nobackfill 2>/dev/null || true
+      ceph osd unset norecover 2>/dev/null || true
+
+      for I in $(seq 1 45)
+      do
+        ST=$(timeout 5 ceph status --format json 2>/dev/null || echo "{}")
+        NUM=$(echo "$ST" | jq -r '.osdmap.num_osds // 0')
+        UP=$(echo "$ST" | jq -r '.osdmap.num_up_osds // 0')
+        HEALTH=$(echo "$ST" | jq -r '.health.status // "HEALTH_ERR"')
+        if [ "$NUM" -gt 0 ] && [ "$UP" -eq "$NUM" ] && [ "$HEALTH" != "HEALTH_ERR" ]
+        then
+          pvesm set "{{ ceph_pool_name }}" --disable 0 2>/dev/null || true
+          exit 0
+        fi
+        sleep 2
+      done
+      exit 1
+  delegate_to: "{{ first_online_node | default('localhost', true) }}"
+  become: true
+  when:
+    - ceph_enabled | default(false) | bool
+    - ceph_action == 'start'
+    - (first_online_node | default('')) != ''
+  changed_when: true
+
+- name: "Ceph Stop - Rafraichissement de la Sonde 9 avant arret"
+  ansible.builtin.include_tasks: ../checks/check_ceph.yml
+  when:
+    - ceph_enabled | default(false) | bool
+    - ceph_action == 'stop'
+
+- name: "Ceph Stop - Barriere absolue (refus si des invites sont encore sur Ceph)"
+  ansible.builtin.assert:
+    that:
+      - ceph_report.guests_on_ceph_count == 0
+    fail_msg: >-
+      Arret Ceph refuse : les invites {{ ceph_report.guests_on_ceph | join(', ') }}
+      possedent encore des disques sur {{ ceph_pool_name }}.
+  when:
+    - ceph_enabled | default(false) | bool
+    - ceph_action == 'stop'
+
+- name: "Ceph Stop - Desactivation stockage Proxmox et pose des flags anti-rebalance"
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      pvesm set "{{ ceph_pool_name }}" --disable 1 2>/dev/null || true
+      if timeout 5 ceph -s >/dev/null 2>&1
+      then
+        ceph osd set noout
+        ceph osd set norebalance
+        ceph osd set nobackfill
+        ceph osd set norecover
+      fi
+  delegate_to: "{{ first_online_node | default('localhost', true) }}"
+  become: true
+  when:
+    - ceph_enabled | default(false) | bool
+    - ceph_action == 'stop'
+    - ceph_report.running | bool
+    - (first_online_node | default('')) != ''
+  changed_when: true
+
+- name: "Ceph Stop - Arret propre OSD -> MGR -> MON et mise en veille HDD optionnelle"
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      systemctl stop ceph-osd.target 2>/dev/null || true
+      sleep 2
+      systemctl stop ceph-mgr.target 2>/dev/null || true
+      systemctl stop ceph-mon.target 2>/dev/null || true
+      systemctl disable ceph.target ceph-mon.target ceph-mgr.target ceph-osd.target 2>/dev/null || true
+
+      if [ "{{ ceph_spindown_hdd_when_stopped | default(true) | lower }}" = "true" ] && command -v hdparm >/dev/null 2>&1
+      then
+        for DPATH in {{ (ceph_nodes[item].osd_disks | default([])) | join(' ') }}
+        do
+          [ -e "$DPATH" ] || continue
+          REAL_DEV=$(readlink -f "$DPATH")
+          BASE_DEV=$(basename "$REAL_DEV")
+          if [ -f "/sys/block/$BASE_DEV/queue/rotational" ] && [ "$(cat /sys/block/$BASE_DEV/queue/rotational)" = "1" ]
+          then
+            hdparm -y "$REAL_DEV" >/dev/null 2>&1 || true
+          fi
+        done
+      fi
+  delegate_to: "{{ item }}"
+  become: true
+  loop: "{{ online_pve_nodes }}"
+  when:
+    - ceph_enabled | default(false) | bool
+    - ceph_action == 'stop'
+    - item in (ceph_nodes | default({}))
+  changed_when: true

@@ -1,0 +1,150 @@
+---
+- name: "Placement - Verification du parametre placement_mode"
+  ansible.builtin.assert:
+    that:
+      - placement_mode in [
+          'consolidate_pve1',
+          'consolidate_pve2',
+          'distribute_nominal'
+        ]
+    fail_msg: "Mode de placement invalide : {{ placement_mode }}"
+
+- name: "Placement - Attente des taches et nettoyage des verrous"
+  ansible.builtin.include_tasks: task_wait_and_unlock.yml
+
+- name: "Placement - Rafraichissement des sondes"
+  ansible.builtin.include_tasks: run_all_checks.yml
+
+- name: "Placement - Verification des tags home-pveX (sauf si --force)"
+  ansible.builtin.assert:
+    that:
+      - (force_mode | default(false) | bool) or (guests_report.missing_home_tag_vmids | length == 0)
+    fail_msg: >-
+      Placement refuse : les VM/CT suivants n'ont pas de tag home-pve1 ou
+      home-pve2 : {{ guests_report.missing_home_tag_vmids | join(',') }}
+      (Ajoutez le tag dans Proxmox ou utilisez --force).
+  when: placement_mode == 'distribute_nominal'
+
+- name: "Placement - Initialisation du plan de migration"
+  ansible.builtin.set_fact:
+    migrations_plan: []
+
+- name: "Placement - Construction de la liste typee des VM/CT a migrer"
+  ansible.builtin.set_fact:
+    migrations_plan: >-
+      {{
+        migrations_plan + [
+          {
+            'vmid': item.vmid,
+            'name': item.name,
+            'type': item.type,
+            'status': item.status,
+            'source_node': item.current_node,
+            'target_node': (
+              'pve1' if placement_mode == 'consolidate_pve1'
+              else ('pve2' if placement_mode == 'consolidate_pve2' else item.home_node)
+            )
+          }
+        ]
+      }}
+  loop: "{{ guests_report.guests }}"
+  when: >-
+    (placement_mode == 'consolidate_pve1' and item.current_node != 'pve1')
+    or (placement_mode == 'consolidate_pve2' and item.current_node != 'pve2')
+    or (
+      placement_mode == 'distribute_nominal'
+      and item.home_node in ['pve1', 'pve2']
+      and item.current_node != item.home_node
+    )
+
+- name: "Placement - Auto-reveil du second noeud si une migration est requise"
+  ansible.builtin.include_tasks: task_wake_nodes.yml
+  vars:
+    wake_target: "all"
+  when:
+    - migrations_plan | length > 0
+    - reachability_report.online_count < 2
+
+- name: "Placement - Auto-desarmement HA avant migration ou consolidation"
+  ansible.builtin.include_tasks: task_ha_control.yml
+  vars:
+    ha_action: "disable"
+  when:
+    - (migrations_plan | length > 0) or (placement_mode in ['consolidate_pve1', 'consolidate_pve2'])
+    - not (ha_report.safe_to_shutdown_nodes | bool)
+
+- name: "Placement - Nettoyage pre-migration et rafraichissement des sondes"
+  ansible.builtin.include_tasks: task_wait_and_unlock.yml
+  when: migrations_plan | length > 0
+
+- name: "Placement - Controles stricts avant execution des migrations"
+  ansible.builtin.assert:
+    that:
+      - reachability_report.online_count == 2
+      - quorum_report.quorate | bool
+      - quorum_report.pmxcfs_writable | bool
+      - (force_mode | default(false) | bool) or (guests_report.active_tasks_count == 0)
+      - (force_mode | default(false) | bool) or (guests_report.locked_guests_count == 0)
+      - ha_report.safe_to_shutdown_nodes | bool
+    fail_msg: >-
+      Migration refusee : online={{ reachability_report.online_count }}/2,
+      Quorum RW={{ quorum_report.pmxcfs_writable }},
+      Blocages invites={{ guests_report.blocking_reasons | join(' | ') }},
+      Blocages HA={{ ha_report.blocking_reasons | join(' | ') }}.
+  when: migrations_plan | length > 0
+
+- name: "Placement - Sync pvesr pre-migration et migration de chaque invite"
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      VMID="{{ item.vmid }}"
+      TYPE="{{ item.type }}"
+      STATUS="{{ item.status }}"
+      TARGET="{{ item.target_node }}"
+
+      systemctl stop pvesr.timer 2>/dev/null || true
+
+      REPL_JOBS=$(pvesh get /cluster/replication --output-format json \
+        2>/dev/null \
+        | jq -r --arg id "$VMID" --arg tgt "$TARGET" \
+          '.[] | select((.guest|tostring)==$id and .target==$tgt) | .id')
+
+      for JOB_ID in $REPL_JOBS
+      do
+        pvesr enable "$JOB_ID" 2>/dev/null || true
+        pvesr run --id "$JOB_ID" 2>/dev/null || true
+      done
+
+      if [ "$TYPE" = "lxc" ]
+      then
+        if [ "$STATUS" = "running" ]
+        then
+          pct migrate "$VMID" "$TARGET" --restart 1
+        else
+          pct migrate "$VMID" "$TARGET"
+        fi
+      else
+        if [ "$STATUS" = "running" ]
+        then
+          qm migrate "$VMID" "$TARGET" --online 1 --with-local-disks 1
+        else
+          qm migrate "$VMID" "$TARGET"
+        fi
+      fi
+  delegate_to: "{{ item.source_node }}"
+  become: true
+  loop: "{{ migrations_plan }}"
+  when: migrations_plan | length > 0
+  changed_when: true
+
+- name: "Placement - Verification finale du placement des invites"
+  ansible.builtin.include_tasks: ../checks/check_guests.yml
+
+- name: "Placement - Assertion que les VM/CT sont sur le noeud attendu"
+  ansible.builtin.assert:
+    that:
+      - >-
+        (placement_mode == 'consolidate_pve1' and (guests_report.all_consolidated_on_pve1 | bool))
+        or (placement_mode == 'consolidate_pve2' and (guests_report.all_consolidated_on_pve2 | bool))
+        or (placement_mode == 'distribute_nominal' and ((guests_report.all_on_home_node | bool) or (force_mode | default(false) | bool)))
+    fail_msg: "Echec de verification post-migration ({{ placement_mode }})."

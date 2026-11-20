@@ -1,0 +1,89 @@
+---
+- name: "Sonde 1 - Verification de corosync-qnetd (5403) et joignabilite des noeuds"
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      QNETD_STATE="false"
+      QDEV_IP="{{ qdevice_host | default('') }}"
+      QDEV_PORT="{{ qdevice_port | default(5403) }}"
+      API_PORT="{{ pve_api_port | default(8006) }}"
+
+      if systemctl is-active --quiet corosync-qnetd 2>/dev/null
+      then
+        QNETD_STATE="true"
+      elif [ -n "$QDEV_IP" ]
+      then
+        if ping -c 1 -W 1 "$QDEV_IP" > /dev/null 2>&1
+        then
+          timeout 2 bash -c "</dev/tcp/$QDEV_IP/$QDEV_PORT" \
+            2>/dev/null && QNETD_STATE="true"
+        fi
+      fi
+
+      check_node()
+      {
+        NODE_IP=$1
+        PING_OK="false"
+        SSH_OK="false"
+        API_OK="false"
+        ONLINE="false"
+
+        ping -c 1 -W 1 "$NODE_IP" > /dev/null 2>&1 && PING_OK="true"
+        if [ "$PING_OK" = "true" ]
+        then
+          timeout 2 bash -c "</dev/tcp/$NODE_IP/22" 2>/dev/null \
+            && SSH_OK="true"
+          timeout 2 bash -c "</dev/tcp/$NODE_IP/$API_PORT" \
+            2>/dev/null && API_OK="true"
+        fi
+
+        if [ "$PING_OK" = "true" ] && [ "$SSH_OK" = "true" ] \
+          && [ "$API_OK" = "true" ]
+        then
+          ONLINE="true"
+        fi
+
+        jq -n \
+          --arg ip "$NODE_IP" \
+          --argjson ping "$PING_OK" \
+          --argjson ssh "$SSH_OK" \
+          --argjson api "$API_OK" \
+          --argjson online "$ONLINE" \
+          '{ip: $ip, ping: $ping, ssh: $ssh, api: $api, online: $online}'
+      }
+
+      PVE1_JSON=$(check_node "{{ hostvars['pve1']['ansible_host'] }}")
+      PVE2_JSON=$(check_node "{{ hostvars['pve2']['ansible_host'] }}")
+
+      jq -n \
+        --argjson qnetd "$QNETD_STATE" \
+        --argjson pve1 "$PVE1_JSON" \
+        --argjson pve2 "$PVE2_JSON" \
+        '{
+          qnetd_pi_active: $qnetd,
+          nodes: { pve1: $pve1, pve2: $pve2 },
+          online_nodes: (
+            [
+              (if $pve1.online then "pve1" else empty end),
+              (if $pve2.online then "pve2" else empty end)
+            ]
+          ),
+          offline_nodes: (
+            [
+              (if ($pve1.online | not) then "pve1" else empty end),
+              (if ($pve2.online | not) then "pve2" else empty end)
+            ]
+          ),
+          online_count: (
+            (if $pve1.online then 1 else 0 end) +
+            (if $pve2.online then 1 else 0 end)
+          )
+        }'
+  register: raw_reachability
+  changed_when: false
+
+- name: "Sonde 1 - Enregistrement des faits de joignabilite"
+  ansible.builtin.set_fact:
+    reachability_report: "{{ raw_reachability.stdout | from_json }}"
+    online_pve_nodes: "{{ (raw_reachability.stdout | from_json).online_nodes }}"
+    first_online_node: "{{ (raw_reachability.stdout | from_json).online_nodes[0] | default('') }}"

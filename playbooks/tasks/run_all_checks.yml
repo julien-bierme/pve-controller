@@ -1,0 +1,67 @@
+---
+- name: "Audit - Sonde 1 (Joignabilite & QDevice 5403)"
+  ansible.builtin.include_tasks: ../checks/check_reachability.yml
+
+- name: "Audit - Sonde 2 (Quorum, Votes & Auto-deblocage expected 1)"
+  ansible.builtin.include_tasks: ../checks/check_quorum.yml
+
+- name: "Audit - Sonde 3 (HA Manager & Watchdogs LRM)"
+  ansible.builtin.include_tasks: ../checks/check_ha.yml
+
+- name: "Audit - Sonde 4 (Replication ZFS pvesr)"
+  ansible.builtin.include_tasks: ../checks/check_replication.yml
+
+- name: "Audit - Sonde 5 (Invites VM/CT, Tags home, Onboot & Locks)"
+  ansible.builtin.include_tasks: ../checks/check_guests.yml
+
+- name: "Audit - Sonde 7 (Activite applicative des CT/VM Web surveilles)"
+  ansible.builtin.include_tasks: ../checks/check_ct_activity.yml
+
+- name: "Audit - Sonde 6 (Activite locale et eligibilite Idle des PVE)"
+  ansible.builtin.include_tasks: ../checks/check_node_activity.yml
+
+- name: "Audit - Sonde 8 (Planifications et historique des Backups vzdump)"
+  ansible.builtin.include_tasks: ../checks/check_backups.yml
+
+- name: "Audit - Sonde 9 (Cluster Ceph et volumes RBD)"
+  ansible.builtin.include_tasks: ../checks/check_ceph.yml
+
+- name: "Audit - Lecture du mode actif courant"
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      if [ -f "{{ controller_mode_file | default('/home/ansible/pve-controller/state/current_mode.json') }}" ]
+      then
+        cat "{{ controller_mode_file | default('/home/ansible/pve-controller/state/current_mode.json') }}"
+      else
+        echo '{"active_mode":"unknown","auto_shutdown_idle_enabled":false}'
+      fi
+  register: current_mode_raw
+  changed_when: false
+
+- name: "Audit - Horodatage du rapport"
+  ansible.builtin.command: date -Iseconds
+  register: check_timestamp
+  changed_when: false
+
+- name: "Audit - Sauvegarde atomique dans state/cluster_status.json"
+  ansible.builtin.copy:
+    content: |
+      {{
+        {
+          'timestamp': check_timestamp.stdout,
+          'mode_info': (current_mode_raw.stdout | from_json),
+          'probed_via_node': (first_online_node | default('none')),
+          'reachability': reachability_report,
+          'quorum': quorum_report,
+          'ha': ha_report,
+          'replication': replication_report,
+          'guests': guests_report,
+          'activity': activity_report,
+          'web_guests': web_guests_report,
+          'backups': backups_report,
+          'ceph': ceph_report
+        } | to_nice_json
+      }}
+    dest: "{{ controller_state_file }}"
+    mode: "0600"

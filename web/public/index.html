@@ -1,0 +1,402 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Console d'Administration Proxmox VE</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-left">
+      <span class="app-title">INFRASTRUCTURE PROXMOX VE</span>
+      <span id="last-audit-time" class="topbar-meta">Dernier relevé : --</span>
+      <span id="probe-live-badge" class="status-pill pill-info hidden">
+        Vérification de conformité en cours...
+      </span>
+    </div>
+    <div class="topbar-right">
+      <button id="btn-probe" class="btn btn-action" type="button">
+        Actualiser l'état (Sonde)
+      </button>
+      <button id="btn-unlock" class="btn btn-secondary" type="button">
+        Purger les verrous
+      </button>
+    </div>
+  </header>
+
+  <main class="page">
+    <!-- Bandeau d'execution en cours -->
+    <div id="job-banner" class="status-banner hidden">
+      <div class="status-banner-left">
+        <span class="dot-pulse"></span>
+        <strong id="job-label">Opération en cours...</strong>
+        <span id="job-elapsed">(0s)</span>
+      </div>
+      <div id="pending-web-open" class="hidden">
+        <a id="pending-web-link" href="#" target="_blank" class="btn btn-success">
+          Ouvrir l'application Web
+        </a>
+      </div>
+    </div>
+
+    <!-- SECTION 1 : Applications Web & Conteneurs surveilles -->
+    <section class="panel">
+      <div class="panel-header">
+        <h2>1. Accès aux Applications hébergées (Réveil &amp; Démarrage auto)</h2>
+      </div>
+      <div class="panel-body">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Service / CT</th>
+              <th>Serveur Porteur</th>
+              <th>État Port Web</th>
+              <th>Trafic Réseau</th>
+              <th>Activité / Condition de veille Eco</th>
+              <th class="col-action">Action</th>
+            </tr>
+          </thead>
+          <tbody id="web-guests-tbody">
+            <tr>
+              <td colspan="6" class="muted-cell">Chargement...</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- SECTION 2 : Mode du Cluster (Etat a gauche / Commandes a droite) -->
+    <section class="panel">
+      <div class="panel-header">
+        <h2>2. Gestion du Mode de Fonctionnement du Cluster</h2>
+        <div class="header-inline-controls">
+          <span id="compliance-badge" class="status-pill pill-neutral">--</span>
+          <span id="active-mode-badge" class="status-pill pill-info">
+            MODE SÉLECTIONNÉ : --
+          </span>
+        </div>
+      </div>
+      <!-- Bandeau rouge si l'etat actuel ne correspond pas au mode selectionne -->
+      <div id="compliance-alert-box" class="compliance-alert hidden">
+        <div class="compliance-alert-text">
+          <strong>ÉTAT ACTUEL NON CONFORME AU MODE SÉLECTIONNÉ :</strong>
+          <ul id="compliance-reasons-list" class="compliance-list"></ul>
+        </div>
+        <button id="btn-restore-mode" class="btn btn-danger" type="button">
+          Remettre comme le mode sélectionné le veut
+        </button>
+      </div>
+      <div class="panel-body split-2">
+        <!-- Colonne gauche : Lecture seule (Ce que fait le mode actuel) -->
+        <div class="info-block">
+          <h3 class="block-title">Règles appliquées par le mode en cours</h3>
+          <table class="kv-table">
+            <tbody>
+              <tr>
+                <th>Alimentation des serveurs</th>
+                <td id="sum-nodes">--</td>
+              </tr>
+              <tr>
+                <th>Placement des CT / VM</th>
+                <td id="sum-guests">--</td>
+              </tr>
+              <tr>
+                <th>Réplication ZFS (pvesr)</th>
+                <td id="sum-repl">--</td>
+              </tr>
+              <tr>
+                <th>Haute Disponibilité (HA)</th>
+                <td id="sum-ha">--</td>
+              </tr>
+              <tr>
+                <th>Extinction automatique (Idle)</th>
+                <td id="sum-idle">--</td>
+              </tr>
+            </tbody>
+          </table>
+
+          <h3 class="block-title mt-16">Vérifications &amp; Bloqueurs détectés</h3>
+          <table class="kv-table">
+            <tbody>
+              <tr>
+                <th>Quorum &amp; /etc/pve</th>
+                <td id="st-quorum-full">--</td>
+              </tr>
+              <tr>
+                <th>QDevice (Port 5403)</th>
+                <td id="st-qdevice">--</td>
+              </tr>
+              <tr>
+                <th>Bloqueurs HA / Watchdogs</th>
+                <td id="blk-ha">--</td>
+              </tr>
+              <tr>
+                <th>Bloqueurs Tâches / Locks</th>
+                <td id="blk-guests">--</td>
+              </tr>
+	      <tr>
+                <th>Stockage Ceph (RBD)</th>
+                <td id="st-ceph">--</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <!-- Colonne droite : Zone d'action (Options + Boutons de bascule) -->
+        <div class="control-block">
+          <h3 class="block-title">Commander un changement de mode</h3>
+
+          <div class="options-group">
+            <div class="options-group-title">
+              Étape A — Options à appliquer lors de la bascule :
+            </div>
+            <label class="option-row">
+              <input type="checkbox" id="opt-keep-running">
+              <span>
+                <strong>Conserver les CT/VM allumés</strong>
+                (ne pas éteindre ceux qui ont <code>onboot=0</code>)
+              </span>
+            </label>
+            <label class="option-row">
+              <input type="checkbox" id="opt-allow-quorum" checked>
+              <span>
+                <strong>Autoriser le repli Quorum mono-nœud</strong>
+                (<code>pvecm expected 1</code> si le QDevice est éteint)
+              </span>
+            </label>
+            <label class="option-row option-warn">
+              <input type="checkbox" id="opt-force-mode">
+              <span>
+                <strong>Forcer le changement de mode (<code>--force</code>)</strong>
+                (déverrouiller les locks et ignorer les erreurs non-fatales)
+              </span>
+            </label>
+          </div>
+
+          <div class="options-group-title">
+            Étape B — Choisir et appliquer le mode cible :
+          </div>
+          <div class="mode-buttons-list">
+            <button class="btn-mode" data-mode="eco_plus" type="button">
+              <span class="btn-mode-title">Appliquer Mode ECO +</span>
+              <span class="btn-mode-sub">
+                Tout sur PVE1, PVE2 éteint, veille auto PVE1 si inactif
+              </span>
+            </button>
+            <button class="btn-mode" data-mode="eco" type="button">
+              <span class="btn-mode-title">Appliquer Mode ECO</span>
+              <span class="btn-mode-sub">
+                CT sur leur nœud nominal, veille auto indépendante PVE1 / PVE2
+              </span>
+            </button>
+            <button class="btn-mode" data-mode="pve1" type="button">
+              <span class="btn-mode-title">Appliquer Mode PVE1 SEUL</span>
+              <span class="btn-mode-sub">
+                Tout sur PVE1 allumé 24/7, PVE2 éteint
+              </span>
+            </button>
+            <button class="btn-mode" data-mode="pve2" type="button">
+              <span class="btn-mode-title">Appliquer Mode PVE2 SEUL</span>
+              <span class="btn-mode-sub">
+                Tout sur PVE2 allumé 24/7, PVE1 éteint
+              </span>
+            </button>
+            <button class="btn-mode" data-mode="replication" type="button">
+              <span class="btn-mode-title">Appliquer Mode RÉPLICATION</span>
+              <span class="btn-mode-sub">
+                PVE1 + PVE2 allumés 24/7, réplication ZFS active, HA désarmée
+              </span>
+            </button>
+            <button class="btn-mode" data-mode="ha" type="button">
+              <span class="btn-mode-title">Appliquer Mode HAUTE DISPO (HA)</span>
+              <span class="btn-mode-sub">
+                PVE1 + PVE2 allumés 24/7, réplication ZFS + HA active
+              </span>
+            </button>
+	    <button class="btn-mode" data-mode="ceph" type="button">
+              <span class="btn-mode-title">Appliquer Mode CEPH + HA</span>
+              <span class="btn-mode-sub">
+                PVE1 + PVE2 24/7, disques sur Ceph RBD, HA active (pvesr suspendu)
+              </span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 3 : Serveurs Physiques PVE1 & PVE2 -->
+    <section class="panel">
+      <div class="panel-header">
+        <h2>3. État et Contrôle Électrique des Serveurs (PVE1 &amp; PVE2)</h2>
+        <div class="header-inline-controls">
+          <label class="inline-chk">
+            <input type="checkbox" id="opt-stop-guests" checked>
+            <span>Option d'extinction : Arrêter proprement les CT/VM du serveur avant coupure</span>
+          </label>
+          <button id="btn-wake-all" class="btn btn-secondary" type="button">
+            Réveiller PVE1 + PVE2 (WoL)
+          </button>
+        </div>
+      </div>
+      <div class="panel-body split-2">
+        <!-- Serveur PVE1 -->
+        <div class="server-box">
+          <div class="server-box-head">
+            <h3>Serveur PVE1</h3>
+            <span id="badge-pve1" class="status-pill">--</span>
+          </div>
+          <table class="kv-table">
+            <tbody>
+              <tr><th>Adresse IP / Services</th><td id="info-pve1">--</td></tr>
+              <tr><th>Statut Watchdog LRM</th><td id="lrm-pve1">--</td></tr>
+              <tr><th>CT/VM en cours / Uptime</th><td id="vm-up-pve1">--</td></tr>
+              <tr><th>Condition de veille Eco</th><td id="blk-idle-pve1">--</td></tr>
+            </tbody>
+          </table>
+          <div class="server-box-actions">
+            <button id="btn-wake-pve1" class="btn btn-success" type="button">
+              Allumer PVE1 (Wake-on-LAN)
+            </button>
+            <button id="btn-off-pve1" class="btn btn-danger" type="button">
+              Éteindre PVE1
+            </button>
+          </div>
+        </div>
+
+        <!-- Serveur PVE2 -->
+        <div class="server-box">
+          <div class="server-box-head">
+            <h3>Serveur PVE2</h3>
+            <span id="badge-pve2" class="status-pill">--</span>
+          </div>
+          <table class="kv-table">
+            <tbody>
+              <tr><th>Adresse IP / Services</th><td id="info-pve2">--</td></tr>
+              <tr><th>Statut Watchdog LRM</th><td id="lrm-pve2">--</td></tr>
+              <tr><th>CT/VM en cours / Uptime</th><td id="vm-up-pve2">--</td></tr>
+              <tr><th>Condition de veille Eco</th><td id="blk-idle-pve2">--</td></tr>
+            </tbody>
+          </table>
+          <div class="server-box-actions">
+            <button id="btn-wake-pve2" class="btn btn-success" type="button">
+              Allumer PVE2 (Wake-on-LAN)
+            </button>
+            <button id="btn-off-pve2" class="btn btn-danger" type="button">
+              Éteindre PVE2
+            </button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 4 : Replications ZFS & Sauvegardes -->
+    <section class="panel">
+      <div class="panel-header">
+        <h2>4. État des Réplications ZFS (pvesr) &amp; Sauvegardes (vzdump)</h2>
+        <div class="header-inline-controls">
+          <button id="btn-daily-maint" class="btn btn-action" type="button">
+            Lancer Réplication + Backup maintenant
+          </button>
+        </div>
+      </div>
+      <div class="panel-body split-2">
+        <!-- Table des Replications -->
+        <div>
+          <h3 class="block-title">Jobs de Réplication ZFS configurés</h3>
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Job / CT</th>
+                <th>Direction</th>
+                <th>Horaire</th>
+                <th>Dernière Sync</th>
+                <th>Durée</th>
+                <th>Statut</th>
+              </tr>
+            </thead>
+            <tbody id="repl-tbody">
+              <tr><td colspan="6" class="muted-cell">--</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <!-- Table des Backups -->
+        <div>
+          <h3 class="block-title">Planifications Backup &amp; Dernières Exécutions</h3>
+          <div id="backup-schedules-box" class="schedules-summary">--</div>
+          <table class="data-table mt-8">
+            <thead>
+              <tr>
+                <th>Date / Heure</th>
+                <th>VMID</th>
+                <th>Nœud</th>
+                <th>Origine</th>
+                <th>Durée</th>
+                <th>Statut</th>
+              </tr>
+            </thead>
+            <tbody id="backups-tbody">
+              <tr><td colspan="6" class="muted-cell">--</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 5 : Inventaire des CT / VM -->
+    <section class="panel">
+      <div class="panel-header">
+        <h2>5. Inventaire des Conteneurs (LXC) &amp; Machines Virtuelles (QEMU)</h2>
+      </div>
+      <div class="panel-body">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>VMID</th>
+              <th>Nom</th>
+              <th>Type</th>
+              <th>État</th>
+              <th>Serveur Actuel</th>
+              <th>Serveur Nominal (Tag)</th>
+              <th>Démarrage Auto (Onboot)</th>
+              <th>Ordre</th>
+              <th>Verrou</th>
+            </tr>
+          </thead>
+          <tbody id="guests-tbody">
+            <tr><td colspan="9" class="muted-cell">--</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- SECTION 6 : Journal d'execution -->
+    <section class="panel">
+      <div class="panel-header">
+        <div class="header-inline-controls">
+          <h2>6. Journal d'Exécution</h2>
+          <span id="log-status-badge" class="status-pill pill-neutral">
+            En attente
+          </span>
+        </div>
+        <div class="header-inline-controls">
+          <label class="inline-chk">
+            <input type="checkbox" id="opt-log-simple" checked>
+            <span>Vue simplifiée (Étapes clés uniquement)</span>
+          </label>
+          <label class="inline-chk">
+            <input type="checkbox" id="opt-log-autoscroll" checked>
+            <span>Défilement automatique en bas</span>
+          </label>
+        </div>
+      </div>
+      <div class="panel-body">
+        <pre id="ansible-log-output" class="log-viewer">Aucun journal.</pre>
+      </div>
+    </section>
+  </main>
+
+  <script src="/app.js"></script>
+</body>
+</html>

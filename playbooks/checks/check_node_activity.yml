@@ -1,0 +1,168 @@
+---
+- name: "Sonde 6 - Verification d'activite locale (hors SSH ansible) sur chaque PVE"
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      UPTIME_SEC=$(awk '{print int($1)}' /proc/uptime 2>/dev/null)
+      [ -z "$UPTIME_SEC" ] && UPTIME_SEC=0
+
+      # On ignore les sessions SSH automatiques de l'utilisateur ansible
+      SSH_TTY_COUNT=$(who 2>/dev/null | awk '$1 != "ansible"' | wc -l)
+      [ -z "$SSH_TTY_COUNT" ] && SSH_TTY_COUNT=0
+
+      WEB_CONSOLE_COUNT=$(ps -eo comm= 2>/dev/null \
+        | grep -Ec '^(vncterm|spiceterm|termproxy)$' || true)
+      [ -z "$WEB_CONSOLE_COUNT" ] && WEB_CONSOLE_COUNT=0
+
+      ZFS_BUSY="false"
+      zpool status 2>/dev/null \
+        | grep -Eq "scan: (scrub|resilver) in progress" && ZFS_BUSY="true"
+
+      # Verification d'operations d'admin ou SSH humain dans tous les CT locaux actifs
+      CT_ADMIN_LIST="[]"
+      for CT_ID in $(pct list 2>/dev/null | awk 'NR>1 && $2=="running" {print $1}')
+      do
+        CT_SSH=$(pct exec "$CT_ID" -- who 2>/dev/null | awk '$1 != "ansible"' | wc -l)
+        CT_PR=$(pct exec "$CT_ID" -- ps -eo comm= 2>/dev/null \
+          | grep -E '^(apt|apt-get|dpkg|yunohost|tar|gzip|zstd|rsync|borg|restic|mysqldump)$' \
+          | sort -u | tr '\n' ',' | sed 's/,$//')
+        if [ "${CT_SSH:-0}" -gt 0 ] || [ -n "$CT_PR" ]
+        then
+          MSG="CT $CT_ID en cours d'administration"
+          [ -n "$CT_PR" ] && MSG="CT $CT_ID op. en cours ($CT_PR)"
+          [ "${CT_SSH:-0}" -gt 0 ] && MSG="$MSG (SSH actif)"
+          CT_ADMIN_LIST=$(echo "$CT_ADMIN_LIST" | jq --arg m "$MSG" '. + [$m]')
+        fi
+      done
+
+      jq -n \
+        --arg node "$(hostname)" \
+        --argjson up "$UPTIME_SEC" \
+        --argjson ssh "$SSH_TTY_COUNT" \
+        --argjson web "$WEB_CONSOLE_COUNT" \
+        --argjson zfs "$ZFS_BUSY" \
+        --argjson ct_adm "$CT_ADMIN_LIST" \
+        '{
+          node: $node,
+          uptime_seconds: $up,
+          interactive_ssh_sessions: $ssh,
+          active_web_consoles: $web,
+          zfs_maintenance_active: $zfs,
+          ct_admin_blockers: $ct_adm
+        }'
+  delegate_to: "{{ item }}"
+  become: true
+  loop: "{{ online_pve_nodes }}"
+  register: raw_node_activity
+  changed_when: false
+  when: online_pve_nodes | length > 0
+
+- name: "Sonde 6 - Consolidation de l'eligibilite Idle des PVE (basee sur l'activite reelle des CT)"
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      ACT_LIST=$(echo "{{
+        raw_node_activity.results | default([])
+        | map(attribute='stdout')
+        | map('from_json')
+        | list | to_json | b64encode
+      }}" | base64 -d)
+      [ -z "$ACT_LIST" ] && ACT_LIST="[]"
+
+      REACH_JSON=$(echo "{{ reachability_report | to_json | b64encode }}" | base64 -d)
+      GUESTS_JSON=$(echo "{{ guests_report | to_json | b64encode }}" | base64 -d)
+      REPL_JSON=$(echo "{{ replication_report | to_json | b64encode }}" | base64 -d)
+      HA_JSON=$(echo "{{ ha_report | to_json | b64encode }}" | base64 -d)
+      WEB_G_JSON=$(echo "{{ web_guests_report | default([]) | to_json | b64encode }}" | base64 -d)
+
+      MIN_UPTIME={{ min_uptime_before_idle_sec | default(900) }}
+      MIN_GRACE={{ min_grace_after_action_sec | default(900) }}
+      TS_FILE="{{ controller_action_ts_file | default('/home/ansible/pve-controller/state/last_action_epoch') }}"
+
+      NOW_EPOCH=$(date +%s)
+      LAST_ACTION_EPOCH=0
+      if [ -f "$TS_FILE" ]
+      then
+        LAST_ACTION_EPOCH=$(cat "$TS_FILE" 2>/dev/null)
+        [ -z "$LAST_ACTION_EPOCH" ] && LAST_ACTION_EPOCH=0
+      fi
+      SECONDS_SINCE_ACTION=$((NOW_EPOCH - LAST_ACTION_EPOCH))
+
+      jq -n \
+        --argjson list "$ACT_LIST" \
+        --argjson min_up "$MIN_UPTIME" \
+        --argjson min_gr "$MIN_GRACE" \
+        --argjson since_act "$SECONDS_SINCE_ACTION" \
+        --argjson reach "$REACH_JSON" \
+        --argjson guests "$GUESTS_JSON" \
+        --argjson repl "$REPL_JSON" \
+        --argjson ha "$HA_JSON" \
+        --argjson web_g "$WEB_G_JSON" \
+        '
+        def node_info(n):
+          ([ $list[] | select(.node == n) ][0] // {
+            node: n,
+            uptime_seconds: 0,
+            interactive_ssh_sessions: 0,
+            active_web_consoles: 0,
+            zfs_maintenance_active: false,
+            ct_admin_blockers: []
+          });
+        def active_web_ct_blockers(n):
+          [
+            $web_g[]
+            | select(.current_node == n and .status == "running" and (.idle_ready_for_shutdown | not))
+            | "CT " + (.vmid|tostring) + " (" + .name + ") actif : " + (.idle_blockers | join(", "))
+          ];
+        def node_blockers(n; is_online):
+          (node_info(n)) as $inf
+          | if (is_online | not) then ["Noeud deja eteint"]
+            else (
+              active_web_ct_blockers(n)
+              + ($inf.ct_admin_blockers // [])
+              + [
+                (if $guests.active_tasks_count > 0 then ($guests.active_tasks_count|tostring) + " tache(s) Proxmox en cours" else empty end),
+                (if $guests.locked_guests_count > 0 then ($guests.locked_guests_count|tostring) + " VM/CT verrouille(s)" else empty end),
+                (if $repl.active_syncs > 0 then ($repl.active_syncs|tostring) + " sync(s) pvesr en cours" else empty end),
+                (if ($ha.safe_to_shutdown_nodes | not) then "Watchdog HA actif" else empty end),
+                (if $inf.interactive_ssh_sessions > 0 then ($inf.interactive_ssh_sessions|tostring) + " session(s) SSH ouverte(s) sur " + n else empty end),
+                (if $inf.active_web_consoles > 0 then ($inf.active_web_consoles|tostring) + " console(s) Web ouverte(s) sur " + n else empty end),
+                (if $inf.zfs_maintenance_active then "Scrub/Resilver ZFS en cours" else empty end),
+                (if $inf.uptime_seconds < $min_up then "Uptime PVE recent (" + ($inf.uptime_seconds|tostring) + "s < " + ($min_up|tostring) + "s)" else empty end),
+                (if $since_act < $min_gr then "Action recente il y a " + ($since_act|tostring) + "s (< " + ($min_gr|tostring) + "s)" else empty end)
+              ]
+              | unique
+            )
+            end;
+        {
+          min_uptime_required_sec: $min_up,
+          min_grace_after_action_sec: $min_gr,
+          seconds_since_last_action: $since_act,
+          pve1: (
+            node_info("pve1") + {
+              running_guests: $guests.running_guests_pve1,
+              idle_blockers: node_blockers("pve1"; $reach.nodes.pve1.online),
+              idle_ready_for_shutdown: (
+                $reach.nodes.pve1.online
+                and ((node_blockers("pve1"; $reach.nodes.pve1.online) | length) == 0)
+              )
+            }
+          ),
+          pve2: (
+            node_info("pve2") + {
+              running_guests: $guests.running_guests_pve2,
+              idle_blockers: node_blockers("pve2"; $reach.nodes.pve2.online),
+              idle_ready_for_shutdown: (
+                $reach.nodes.pve2.online
+                and ((node_blockers("pve2"; $reach.nodes.pve2.online) | length) == 0)
+              )
+            }
+          )
+        }
+        '
+  register: consolidated_activity
+  changed_when: false
+
+- name: "Sonde 6 - Enregistrement du rapport d'activite des noeuds"
+  ansible.builtin.set_fact:
+    activity_report: "{{ consolidated_activity.stdout | from_json }}"

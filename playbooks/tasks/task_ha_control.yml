@@ -1,0 +1,190 @@
+---
+- name: "HA - Verification du parametre ha_action"
+  ansible.builtin.assert:
+    that:
+      - ha_action in ['enable', 'disable']
+    fail_msg: "Parametre ha_action invalide (attendu: enable ou disable)"
+
+- name: "HA - Nettoyage pre-action des taches et verrous orphelins"
+  ansible.builtin.include_tasks: task_wait_and_unlock.yml
+
+- name: "HA - Rafraichissement des sondes pre-action"
+  ansible.builtin.include_tasks: run_all_checks.yml
+
+- name: "HA - Verification du Quorum et de /etc/pve en ecriture"
+  ansible.builtin.assert:
+    that:
+      - quorum_report.quorate | bool
+      - quorum_report.pmxcfs_writable | bool
+    fail_msg: "Action HA refusee : Quorum inactif ou /etc/pve en lecture seule."
+
+- name: "HA (Enable) - Exigence des 2 noeuds allumes et pvesr sain"
+  ansible.builtin.assert:
+    that:
+      - reachability_report.online_count == 2
+      - (force_mode | default(false) | bool) or (replication_report.replication_healthy | bool)
+      - (force_mode | default(false) | bool) or (guests_report.locked_guests_count == 0)
+    fail_msg: >-
+      Activation HA refusee : online={{ reachability_report.online_count }}/2,
+      Erreurs replication={{ replication_report.blocking_reasons | join(', ') }},
+      Erreurs invites={{ guests_report.blocking_reasons | join(', ') }}.
+  when: ha_action == 'enable'
+
+- name: "HA (Disable 1) - Passage de tes ressources HA configurees en state=ignored"
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      SIDS=$(pvesh get /cluster/ha/resources --output-format json \
+        2>/dev/null \
+        | jq -r '.[] | select((.state // "started") != "ignored") | .sid')
+      for SID in $SIDS
+      do
+        pvesh set "/cluster/ha/resources/$SID" -state ignored
+      done
+  delegate_to: "{{ first_online_node | default('localhost', true) }}"
+  become: true
+  when:
+    - ha_action == 'disable'
+    - ha_report.resources_configured > 0
+  changed_when: true
+
+- name: "HA (Disable 2) - Attente que le CRM relache tous les services HA"
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      ACTIVE_SRV=$(pvesh get /cluster/ha/status/current \
+        --output-format json 2>/dev/null \
+        | jq '[
+            .[]
+            | select(.type == "service")
+            | select(
+                (.crm_state // .state // "")
+                | test("started|migrate|relocate|fence|recovery|request_stop|request_start|freeze|error")
+              )
+          ] | length')
+      [ -z "$ACTIVE_SRV" ] && ACTIVE_SRV=1
+      [ "$ACTIVE_SRV" -eq 0 ]
+  delegate_to: "{{ first_online_node | default('localhost', true) }}"
+  become: true
+  register: crm_release_wait
+  retries: 15
+  delay: 2
+  until: crm_release_wait.rc == 0
+  when: ha_action == 'disable'
+  changed_when: false
+
+- name: "HA (Disable 3) - Sonde intermediaire HA"
+  ansible.builtin.include_tasks: ../checks/check_ha.yml
+  when: ha_action == 'disable'
+
+- name: "HA (Disable 4) - Desarmement propre des LRM restes actifs a vide"
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: "systemctl restart pve-ha-lrm"
+  delegate_to: "{{ item }}"
+  become: true
+  loop: "{{ ha_report.lrm_stuck_active_nodes }}"
+  when:
+    - ha_action == 'disable'
+    - ha_report.ha_resources_disarmed | bool
+    - ha_report.lrm_stuck_active_nodes | length > 0
+  changed_when: true
+
+- name: "HA (Disable 5) - Remise en idle du CRM si ressources desarmees"
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: "systemctl restart pve-ha-crm"
+  delegate_to: "{{ item }}"
+  become: true
+  loop: "{{ online_pve_nodes }}"
+  when:
+    - ha_action == 'disable'
+    - ha_report.ha_resources_disarmed | bool
+    - not (ha_report.crm_status | regex_search('idle|wait_for_quorum'))
+  changed_when: true
+
+- name: "HA (Disable 6) - Attente du retour en watchdog standby sur les LRM"
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      ST=$(pvesh get /cluster/ha/status/current \
+        --output-format json 2>/dev/null || echo "[]")
+      BAD=$(echo "$ST" | jq '[
+        .[]
+        | select(.type == "lrm")
+        | select((.state // .status // "") | test("active|lost_agent_lock"))
+      ] | length')
+      [ -z "$BAD" ] && BAD=1
+      [ "$BAD" -eq 0 ]
+  delegate_to: "{{ first_online_node | default('localhost', true) }}"
+  become: true
+  register: lrm_standby_wait
+  retries: 15
+  delay: 2
+  until: lrm_standby_wait.rc == 0
+  when: ha_action == 'disable'
+  changed_when: false
+
+- name: "HA (Enable 0) - Sortie du mode node-maintenance si actif sur un noeud"
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: "ha-manager crm-command node-maintenance disable {{ item }} 2>/dev/null || true"
+  delegate_to: "{{ first_online_node | default('localhost', true) }}"
+  become: true
+  loop: "{{ ha_report.maintenance_nodes }}"
+  when:
+    - ha_action == 'enable'
+    - ha_report.maintenance_nodes | length > 0
+  changed_when: true
+
+- name: "HA (Enable 1) - Activation uniquement des ressources HA que tu as configurees"
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      GUESTS_JSON='{{ guests_report.guests | to_json }}'
+      ALL_SIDS=$(pvesh get /cluster/ha/resources \
+        --output-format json 2>/dev/null | jq -r '.[].sid')
+
+      for SID in $ALL_SIDS
+      do
+        VMID=$(echo "$SID" | cut -d: -f2)
+        G_STATUS=$(echo "$GUESTS_JSON" \
+          | jq -r --arg id "$VMID" '.[] | select((.vmid|tostring)==$id) | .status')
+        G_ONBOOT=$(echo "$GUESTS_JSON" \
+          | jq -r --arg id "$VMID" '.[] | select((.vmid|tostring)==$id) | .onboot')
+        [ -z "$G_ONBOOT" ] && G_ONBOOT=0
+
+        TARGET_HA_STATE="stopped"
+        if [ "$G_ONBOOT" -eq 1 ] || [ "$G_STATUS" = "running" ]
+        then
+          TARGET_HA_STATE="started"
+        fi
+        pvesh set "/cluster/ha/resources/$SID" -state "$TARGET_HA_STATE"
+      done
+  delegate_to: "{{ first_online_node | default('localhost', true) }}"
+  become: true
+  when:
+    - ha_action == 'enable'
+    - ha_report.resources_configured > 0
+  changed_when: true
+
+- name: "HA - Rafraichissement final de la sonde HA"
+  ansible.builtin.include_tasks: ../checks/check_ha.yml
+
+- name: "HA - Assertion finale de l'etat HA"
+  ansible.builtin.assert:
+    that:
+      - >-
+        (
+          ha_action == 'disable'
+          and (ha_report.ha_resources_disarmed | bool)
+          and (ha_report.safe_to_shutdown_nodes | bool)
+        )
+        or (
+          ha_action == 'enable'
+          and (ha_report.quorum_ok | bool)
+        )
+    fail_msg: >-
+      Echec de verification HA ({{ ha_action }}) :
+      safe={{ ha_report.safe_to_shutdown_nodes }},
+      raisons={{ ha_report.blocking_reasons | join(' | ') }}

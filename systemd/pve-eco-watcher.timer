@@ -1,0 +1,11 @@
+[Unit]
+Description=Timer toutes les 5 minutes pour Proxmox VE Eco Idle Watcher
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=5min
+AccuracySec=15s
+Unit=pve-eco-watcher.service
+
+[Install]
+WantedBy=timers.target

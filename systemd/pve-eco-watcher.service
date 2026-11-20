@@ -1,0 +1,17 @@
+[Unit]
+Description=Proxmox VE Eco/Eco+ Idle Auto-Shutdown Watcher
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=ansible
+Group=ansible
+WorkingDirectory=/home/ansible/pve-controller
+Environment="HOME=/home/ansible"
+Environment="PYTHONUNBUFFERED=1"
+Environment="ANSIBLE_FORCE_COLOR=0"
+Environment="PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+ExecStart=/home/ansible/pve-controller/scripts/eco_idle_watcher.bash
+NoNewPrivileges=true
+ProtectSystem=full

@@ -1,0 +1,133 @@
+---
+- name: "Quorum Heal - Deblocage automatique du Quorum et rafraichissement HA"
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      is_quorate()
+      {
+        mountpoint -q /etc/pve \
+          && pvecm status 2>/dev/null | grep -Eq "^[[:space:]]*Quorate:[[:space:]]+Yes"
+      }
+
+      refresh_stale_ha()
+      {
+        ACTIVE_HA=$(pvesh get /cluster/ha/resources --output-format json 2>/dev/null \
+          | jq '[.[] | select((.state // "started") != "ignored" and (.state // "started") != "disabled" and (.state // "started") != "stopped")] | length')
+        if [ "${ACTIVE_HA:-0}" -eq 0 ]
+        then
+          if pvesh get /cluster/ha/status/current --output-format json 2>/dev/null \
+            | grep -q "old timestamp"
+          then
+            systemctl restart pve-ha-crm pve-ha-lrm 2>/dev/null || true
+            sleep 3
+          fi
+        fi
+      }
+
+      if is_quorate
+      then
+        refresh_stale_ha
+        exit 0
+      fi
+
+      CORO_LOCAL="/etc/corosync/corosync.conf"
+      CORO_MASTER="/etc/pve/corosync.conf"
+      CORO_REF="$CORO_LOCAL"
+      [ -f "$CORO_MASTER" ] && CORO_REF="$CORO_MASTER"
+
+      CORO_IP=$(awk '/device \{/ {d=1} d && /host:/ {print $2; exit}' "$CORO_REF" 2>/dev/null)
+
+      # 1. Si le QDevice (5403) repond, tenter une reconnexion propre
+      if [ -n "$CORO_IP" ] && timeout 2 bash -c "</dev/tcp/$CORO_IP/5403" 2>/dev/null
+      then
+        if [ -f "$CORO_MASTER" ] && ! grep -Eq "^[[:space:]]*device[[:space:]]*\{" "$CORO_LOCAL"
+        then
+          cp "$CORO_MASTER" "$CORO_LOCAL"
+          corosync-cfgtool -R >/dev/null 2>&1 || true
+        fi
+        systemctl restart corosync-qdevice 2>/dev/null || true
+        for I in $(seq 1 6)
+        do
+          if is_quorate
+          then
+            refresh_stale_ha
+            exit 0
+          fi
+          sleep 1
+        done
+      fi
+
+      # 2. Repli mono-noeud : arret qdevice + retrait temporaire de device{} en local
+      systemctl stop corosync-qdevice 2>/dev/null || true
+
+      pvecm expected 1 >/dev/null 2>&1 || true
+      if is_quorate
+      then
+        refresh_stale_ha
+        exit 0
+      fi
+
+      if grep -Eq "^[[:space:]]*device[[:space:]]*\{" "$CORO_LOCAL"
+      then
+        [ -f "${CORO_LOCAL}.qdev.bak" ] || cp "$CORO_LOCAL" "${CORO_LOCAL}.qdev.bak"
+        awk '
+          BEGIN { in_dev = 0; depth = 0 }
+          !in_dev && /^[[:space:]]*device[[:space:]]*\{/ { in_dev = 1; depth = 1; next }
+          in_dev {
+            for (i = 1; i <= length($0); i++) {
+              c = substr($0, i, 1)
+              if (c == "{") depth++
+              else if (c == "}") depth--
+            }
+            if (depth <= 0) { in_dev = 0 }
+            next
+          }
+          { print }
+        ' "$CORO_LOCAL" > "${CORO_LOCAL}.tmp"
+
+        cp "${CORO_LOCAL}.tmp" "$CORO_LOCAL"
+        rm -f "${CORO_LOCAL}.tmp"
+
+        if corosync -t >/dev/null 2>&1
+        then
+          corosync-cfgtool -R >/dev/null 2>&1 || true
+          sleep 1
+        else
+          cp "${CORO_LOCAL}.qdev.bak" "$CORO_LOCAL"
+        fi
+      fi
+
+      for I in $(seq 1 8)
+      do
+        pvecm expected 1 >/dev/null 2>&1 || corosync-quorumtool -e 1 >/dev/null 2>&1 || true
+        if is_quorate
+        then
+          refresh_stale_ha
+          exit 0
+        fi
+        sleep 1
+      done
+
+      # 3. Ultime recours si Corosync n'a pas lache l'ancien etat QDevice a chaud
+      if ! is_quorate
+      then
+        systemctl restart corosync >/dev/null 2>&1 || true
+        sleep 2
+        for I in $(seq 1 8)
+        do
+          pvecm expected 1 >/dev/null 2>&1 || corosync-quorumtool -e 1 >/dev/null 2>&1 || true
+          if is_quorate
+          then
+            refresh_stale_ha
+            exit 0
+          fi
+          sleep 1
+        done
+      fi
+      exit 0
+  delegate_to: "{{ heal_target_node | default('localhost', true) }}"
+  become: true
+  when:
+    - (heal_target_node | default('')) != ''
+    - auto_heal_single_node_quorum | default(true) | bool
+  changed_when: false

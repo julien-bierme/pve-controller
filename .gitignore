@@ -1,0 +1,26 @@
+# Anciens fichiers, sauvegardes temporaires et editeurs
+*.old
+*.old*
+*.bak
+*.tmp
+*.swp
+*~
+
+# Etat runtime, journaux et cle d'authentification Web
+state/
+
+# Inventaires et variables specifiques/confidentielles (utiliser les .defaults)
+inventory/hosts.yml
+inventory/security_hosts.yml
+inventory/group_vars/all/main.yml
+inventory/group_vars/all/web_guests.yml
+inventory/group_vars/all/ceph.yml
+
+# Certificats, cles privees et cache Python/Ansible
+*.key
+*.pem
+*.crt
+.env
+__pycache__/
+*.pyc
+*.retry

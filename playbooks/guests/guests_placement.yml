@@ -1,0 +1,12 @@
+---
+- name: "Module D1 - Placement et migration securisee des VM et CT"
+  hosts: localhost
+  gather_facts: false
+  vars:
+    placement_mode: ""
+  tasks:
+    - name: "Execution de la brique de placement"
+      ansible.builtin.include_tasks: ../tasks/task_guests_placement.yml
+
+    - name: "Audit global post-placement"
+      ansible.builtin.include_tasks: ../tasks/run_all_checks.yml

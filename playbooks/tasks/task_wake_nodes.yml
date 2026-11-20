@@ -1,0 +1,88 @@
+---
+- name: "Wake - Verification du parametre wake_target"
+  ansible.builtin.assert:
+    that:
+      - wake_target in ['pve1', 'pve2', 'all']
+    fail_msg: "Parametre wake_target invalide (attendu: pve1, pve2 ou all)"
+
+- name: "Wake - Enregistrement du timestamp d'action et reset des compteurs Idle"
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      date +%s > "{{ controller_action_ts_file }}"
+      echo "0" > "{{ controller_base_dir }}/state/idle_strikes_pve1"
+      echo "0" > "{{ controller_base_dir }}/state/idle_strikes_pve2"
+      echo "0" > "{{ controller_base_dir }}/state/idle_strikes_eco"
+  changed_when: false
+
+- name: "Wake - Determination de la liste des noeuds a reveiller"
+  ansible.builtin.set_fact:
+    nodes_to_wake: >-
+      {{ ['pve1', 'pve2'] if wake_target == 'all' else [wake_target] }}
+
+- name: "Wake - Sonde de joignabilite initiale"
+  ansible.builtin.include_tasks: ../checks/check_reachability.yml
+
+- name: "Wake - Envoi Magic Packet Wake-on-LAN (-i IP_PVE MAC) et attente Ping"
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      NODE_IP="{{ hostvars[item]['ansible_host'] }}"
+      MAC="{{ hostvars[item]['mac_address'] }}"
+      for I in $(seq 1 18)
+      do
+        if ping -c 1 -W 1 "$NODE_IP" > /dev/null 2>&1
+        then
+          exit 0
+        fi
+        wakeonlan -i "$NODE_IP" "$MAC" > /dev/null
+        sleep 10
+      done
+      ping -c 1 -W 2 "$NODE_IP" > /dev/null 2>&1
+  loop: "{{ nodes_to_wake }}"
+  when: not reachability_report.nodes[item].online
+  changed_when: true
+
+- name: "Wake - Attente du port SSH (22) sur les noeuds cibles"
+  ansible.builtin.wait_for:
+    host: "{{ hostvars[item]['ansible_host'] }}"
+    port: 22
+    delay: 2
+    timeout: "{{ wol_timeout_seconds | default(180) }}"
+    state: started
+  loop: "{{ nodes_to_wake }}"
+
+- name: "Wake - Attente de l'API Proxmox (8006) sur les noeuds cibles"
+  ansible.builtin.wait_for:
+    host: "{{ hostvars[item]['ansible_host'] }}"
+    port: "{{ pve_api_port | default(8006) }}"
+    delay: 2
+    timeout: "{{ wol_timeout_seconds | default(180) }}"
+    state: started
+  loop: "{{ nodes_to_wake }}"
+
+- name: "Wake - Rafraichissement de la joignabilite apres demarrage"
+  ansible.builtin.include_tasks: ../checks/check_reachability.yml
+
+- name: "Wake - Auto-deblocage Quorum si 1 seul noeud allume sans Pi"
+  ansible.builtin.include_tasks: task_heal_quorum.yml
+  vars:
+    heal_target_node: "{{ first_online_node }}"
+  when:
+    - (first_online_node | default('')) != ''
+    - reachability_report.online_count == 1
+
+- name: "Wake - Attente du montage /etc/pve (RW) et du Quorum sur les noeuds cibles"
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      [ -w /etc/pve ] || exit 1
+      pvecm status 2>/dev/null | grep -Eq "^Quorate:\s+Yes" || exit 1
+  delegate_to: "{{ item }}"
+  become: true
+  register: pve_ready_check
+  retries: 25
+  delay: 3
+  until: pve_ready_check.rc == 0
+  changed_when: false
+  loop: "{{ nodes_to_wake }}"

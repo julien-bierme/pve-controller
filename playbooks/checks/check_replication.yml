@@ -1,0 +1,119 @@
+---
+- name: "Sonde 4 - Collecte de l'etat pvesr sur chaque noeud en ligne"
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      TIMER_ACTIVE="false"
+      systemctl is-active --quiet pvesr.timer 2>/dev/null && TIMER_ACTIVE="true"
+
+      REPL_LIST=$(pvesh get /nodes/$(hostname)/replication \
+        --output-format json 2>/dev/null || echo "[]")
+      [ -z "$REPL_LIST" ] && REPL_LIST="[]"
+
+      jq -n \
+        --arg node "$(hostname)" \
+        --argjson timer "$TIMER_ACTIVE" \
+        --argjson jobs "$REPL_LIST" \
+        '{node: $node, timer_active: $timer, jobs: $jobs}'
+  delegate_to: "{{ item }}"
+  become: true
+  loop: "{{ online_pve_nodes }}"
+  register: per_node_repl
+  changed_when: false
+  when: online_pve_nodes | length > 0
+
+- name: "Sonde 4 - Consolidation globale de la replication ZFS (pvesr)"
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      CFG_JOBS=$(pvesh get /cluster/replication \
+        --output-format json 2>/dev/null)
+      [ -z "$CFG_JOBS" ] && CFG_JOBS="[]"
+
+      NODE_RESULTS=$(echo "{{
+        per_node_repl.results | default([])
+        | map(attribute='stdout')
+        | map('from_json')
+        | list | to_json | b64encode
+      }}" | base64 -d)
+      [ -z "$NODE_RESULTS" ] && NODE_RESULTS="[]"
+
+      jq -n \
+        --argjson cfg "$CFG_JOBS" \
+        --argjson nodes "$NODE_RESULTS" \
+        '
+        ([ $nodes[].jobs[] ]) as $st
+        | ([ $st[] | select(.pid != null) ]) as $running_jobs
+        | ([ $st[] | select((.fail_count // 0) > 0 and (.disable // 0) == 0) ]) as $failed_jobs
+        | {
+            timers_active_nodes: [
+              $nodes[] | select(.timer_active == true) | .node
+            ],
+            jobs_configured: ($cfg | length),
+            jobs_enabled: (
+              [$cfg[] | select((.disable // 0) == 0)] | length
+            ),
+            jobs_disabled: (
+              [$cfg[] | select((.disable // 0) == 1)] | length
+            ),
+            total_fail_count: (
+              [$st[] | select((.disable // 0) == 0) | (.fail_count // 0)] | add // 0
+            ),
+            active_syncs: ($running_jobs | length),
+            active_sync_ids: [ $running_jobs[].id ],
+            replication_healthy: (($failed_jobs | length) == 0),
+            blocking_reasons: [
+              (
+                $running_jobs[]
+                | "Sync pvesr en cours sur job " + .id + " (PID " + (.pid|tostring) + ")"
+              ),
+              (
+                $failed_jobs[]
+                | "Erreur pvesr sur job " + .id + " (fail_count=" + (.fail_count|tostring) + ")"
+              )
+            ],
+            jobs_detail: [
+              $cfg[] as $c
+              | ([ $st[] | select(.id == $c.id) ][0] // {}) as $s
+              | {
+                  id: $c.id,
+                  guest: $c.guest,
+                  source: ($s.source // $c.source // "pve1"),
+                  target: $c.target,
+                  schedule: ($c.schedule // "*/15"),
+                  disable: ($c.disable // 0),
+                  fail_count: ($s.fail_count // 0),
+                  last_sync: ($s.last_sync // 0),
+                  next_sync: ($s.next_sync // 0),
+                  duration: ($s.duration // 0),
+                  running_pid: ($s.pid // null),
+                  error: ($s.error // "")
+                }
+            ]
+          }
+        '
+  delegate_to: "{{ first_online_node | default('localhost', true) }}"
+  become: true
+  register: raw_replication
+  changed_when: false
+  when: first_online_node != ''
+
+- name: "Sonde 4 - Enregistrement de l'etat de replication"
+  ansible.builtin.set_fact:
+    replication_report: >-
+      {{
+        (raw_replication.stdout | from_json)
+        if (first_online_node != '')
+        else {
+          'timers_active_nodes': [],
+          'jobs_configured': 0,
+          'jobs_enabled': 0,
+          'jobs_disabled': 0,
+          'total_fail_count': 0,
+          'active_syncs': 0,
+          'active_sync_ids': [],
+          'replication_healthy': true,
+          'blocking_reasons': [],
+          'jobs_detail': []
+        }
+      }}

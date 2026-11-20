@@ -1,0 +1,14 @@
+---
+- name: "Module C1 - Reveil Wake-on-LAN et validation sequentielle"
+  hosts: localhost
+  gather_facts: false
+  vars:
+    target_node: ""
+  tasks:
+    - name: "Execution de la brique de reveil"
+      ansible.builtin.include_tasks: ../tasks/task_wake_nodes.yml
+      vars:
+        wake_target: "{{ target_node }}"
+
+    - name: "Audit global post-reveil"
+      ansible.builtin.include_tasks: ../tasks/run_all_checks.yml

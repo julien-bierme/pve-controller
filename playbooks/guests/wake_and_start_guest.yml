@@ -1,0 +1,122 @@
+---
+- name: "Smart Wake-to-Web - Reveil PVE porteur, demarrage CT/VM et attente Web"
+  hosts: localhost
+  gather_facts: false
+  vars:
+    target_vmid: ""
+  tasks:
+    - name: "Recherche du profil de l'invite dans monitored_web_guests"
+      ansible.builtin.set_fact:
+        target_guest_profile: >-
+          {{
+            (
+              monitored_web_guests | default([])
+              | selectattr('vmid', 'equalto', (target_vmid | int))
+              | list
+            )[0] | default({})
+          }}
+
+    - name: "Verification que le VMID existe dans monitored_web_guests"
+      ansible.builtin.assert:
+        that:
+          - target_guest_profile.vmid is defined
+        fail_msg: "Le VMID {{ target_vmid }} n'est pas declare dans monitored_web_guests."
+
+    - name: "Enregistrement du timestamp d'action pour proteger le CT du mode Eco"
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: |
+          date +%s > "{{ controller_action_ts_file }}"
+          echo "0" > "{{ controller_base_dir }}/state/idle_strikes_ct_{{ target_vmid }}"
+          echo "0" > "{{ controller_base_dir }}/state/idle_strikes_pve1"
+          echo "0" > "{{ controller_base_dir }}/state/idle_strikes_pve2"
+      changed_when: false
+
+    - name: "Pre-check - Sonde de joignabilite des noeuds PVE"
+      ansible.builtin.include_tasks: ../checks/check_reachability.yml
+
+    - name: "Reveil du noeud par defaut si les 2 PVE sont eteints"
+      ansible.builtin.include_tasks: ../tasks/task_wake_nodes.yml
+      vars:
+        wake_target: "{{ target_guest_profile.default_node | default('pve1') }}"
+      when: reachability_report.online_count == 0
+
+    - name: "Sonde Quorum et Invites pour localiser le CT/VM {{ target_vmid }}"
+      ansible.builtin.include_tasks: ../checks/check_quorum.yml
+
+    - name: "Localisation du noeud porteur actuel du CT/VM {{ target_vmid }}"
+      ansible.builtin.include_tasks: ../checks/check_guests.yml
+
+    - name: "Extraction du noeud porteur actuel"
+      ansible.builtin.set_fact:
+        guest_cluster_entry: >-
+          {{
+            (
+              guests_report.guests
+              | selectattr('vmid', 'equalto', (target_vmid | int))
+              | list
+            )[0] | default({})
+          }}
+
+    - name: "Verification que le CT/VM existe sur le cluster"
+      ansible.builtin.assert:
+        that:
+          - guest_cluster_entry.current_node is defined
+        fail_msg: "Invite {{ target_vmid }} introuvable dans le cluster Proxmox."
+
+    - name: "Lecture du mode actif pour respecter la symetrie du mode eco"
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: |
+          if [ -f "{{ controller_mode_file | default('/home/ansible/pve-controller/state/current_mode.json') }}" ]
+          then
+            jq -r '.active_mode // "unknown"' "{{ controller_mode_file | default('/home/ansible/pve-controller/state/current_mode.json') }}"
+          else
+            echo "unknown"
+          fi
+      register: wake_guest_mode
+      changed_when: false
+
+    - name: "Reveil des 2 PVE si mode eco, sinon du noeud par defaut si cluster eteint"
+      ansible.builtin.include_tasks: ../tasks/task_wake_nodes.yml
+      vars:
+        wake_target: >-
+          {{
+            'all' if (wake_guest_mode.stdout | trim) == 'eco'
+            else (target_guest_profile.default_node | default('pve1'))
+          }}
+      when: >-
+        reachability_report.online_count == 0
+        or ((wake_guest_mode.stdout | trim) == 'eco' and reachability_report.online_count < 2)
+
+    - name: "Verification du Quorum avant demarrage du CT/VM"
+      ansible.builtin.include_tasks: ../checks/check_quorum.yml
+
+    - name: "Demarrage du CT/VM {{ target_vmid }} sur {{ guest_cluster_entry.current_node }}"
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: |
+          if [ "{{ guest_cluster_entry.type }}" = "lxc" ]
+          then
+            pct unlock {{ target_vmid }} 2>/dev/null || true
+            pct status {{ target_vmid }} | grep -q "running" \
+              || pct start {{ target_vmid }}
+          else
+            qm unlock {{ target_vmid }} 2>/dev/null || true
+            qm status {{ target_vmid }} | grep -q "running" \
+              || qm start {{ target_vmid }}
+          fi
+      delegate_to: "{{ guest_cluster_entry.current_node }}"
+      become: true
+      changed_when: true
+
+    - name: "Attente de l'ouverture du port Web ({{ target_guest_profile.ip }}:{{ target_guest_profile.web_port }})"
+      ansible.builtin.wait_for:
+        host: "{{ target_guest_profile.ip }}"
+        port: "{{ target_guest_profile.web_port | default(443) }}"
+        delay: 2
+        timeout: 120
+        state: started
+
+    - name: "Rafraichissement global de l'etat du cluster"
+      ansible.builtin.include_tasks: ../tasks/run_all_checks.yml

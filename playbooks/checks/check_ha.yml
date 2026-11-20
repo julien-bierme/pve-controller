@@ -1,0 +1,171 @@
+---
+- name: "Sonde 3 - Verification exhaustive HA Manager, LRM, Maintenance et Watchdogs"
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      HA_STATUS=$(pvesh get /cluster/ha/status/current \
+        --output-format json 2>/dev/null)
+      [ -z "$HA_STATUS" ] && HA_STATUS="[]"
+
+      HA_RES=$(pvesh get /cluster/ha/resources \
+        --output-format json 2>/dev/null)
+      [ -z "$HA_RES" ] && HA_RES="[]"
+
+      HA_GROUPS=$(pvesh get /cluster/ha/groups \
+        --output-format json 2>/dev/null)
+      [ -z "$HA_GROUPS" ] && HA_GROUPS="[]"
+
+      PVE1_ON="{{ reachability_report.nodes.pve1.online | lower }}"
+      PVE2_ON="{{ reachability_report.nodes.pve2.online | lower }}"
+
+      jq -n \
+        --argjson status "$HA_STATUS" \
+        --argjson res "$HA_RES" \
+        --argjson groups "$HA_GROUPS" \
+        --argjson pve1_on "$PVE1_ON" \
+        --argjson pve2_on "$PVE2_ON" \
+        '
+        ([ $status[] | select(.id=="master" or .type=="master") ][0] // {}) as $master
+        | ([ $status[] | select(.id=="fencing" or .type=="fencing") ][0] // {}) as $fencing
+        | ([ $status[] | select((.id=="lrm_pve1") or (.type=="lrm" and .node=="pve1")) ][0] // {}) as $lrm1
+        | ([ $status[] | select((.id=="lrm_pve2") or (.type=="lrm" and .node=="pve2")) ][0] // {}) as $lrm2
+        | ($master.state // $master.status // "unknown") as $crm_raw
+        | ($lrm1.state // $lrm1.status // "offline") as $lrm1_raw
+        | ($lrm2.state // $lrm2.status // "offline") as $lrm2_raw
+        | (
+            [
+              $res[]
+              | (.state // "started") as $st
+              | select($st != "ignored" and $st != "disabled" and $st != "stopped")
+            ]
+          ) as $active_res
+        | (
+            [
+              $status[]
+              | select(.type == "service")
+              | select(
+                  (.crm_state // .state // "")
+                  | test("started|migrate|relocate|fence|recovery|request_stop|request_start|freeze|error")
+                )
+            ]
+          ) as $active_crm_services
+        | (
+            ($active_res | length) == 0
+            and ($active_crm_services | length) == 0
+          ) as $ha_disarmed
+        | (
+            if ($pve1_on | not) then true
+            else (
+              ($lrm1_raw | test("idle|wait_for_agent_lock|watchdog standby|maintenance"))
+              and (($lrm1_raw | test("lost_agent_lock|old timestamp")) | not)
+            )
+            end
+          ) as $pve1_wd_standby
+        | (
+            if ($pve2_on | not) then true
+            else (
+              ($lrm2_raw | test("idle|wait_for_agent_lock|watchdog standby|maintenance"))
+              and (($lrm2_raw | test("lost_agent_lock|old timestamp")) | not)
+            )
+            end
+          ) as $pve2_wd_standby
+        | (
+            [
+              (if ($pve1_on and ($lrm1_raw | test("maintenance"))) then "pve1" else empty end),
+              (if ($pve2_on and ($lrm2_raw | test("maintenance"))) then "pve2" else empty end)
+            ]
+          ) as $maint_nodes
+        | (
+            [
+              (if ($pve1_on and $ha_disarmed and ($pve1_wd_standby | not) and ($lrm1_raw | test("active|old timestamp"))) then "pve1" else empty end),
+              (if ($pve2_on and $ha_disarmed and ($pve2_wd_standby | not) and ($lrm2_raw | test("active|old timestamp"))) then "pve2" else empty end)
+            ]
+          ) as $stuck_lrm_nodes
+        | (
+            [
+              (if ($active_res | length) > 0 then "Ressources HA actives (" + ([ $active_res[].sid ] | join(",")) + ")" else empty end),
+              (if ($active_crm_services | length) > 0 then "Services CRM actifs (" + ([ $active_crm_services[].sid ] | join(",")) + ")" else empty end),
+              (if ($pve1_on and ($pve1_wd_standby | not)) then "LRM pve1 arme (" + ($lrm1.status // $lrm1_raw) + ")" else empty end),
+              (if ($pve2_on and ($pve2_wd_standby | not)) then "LRM pve2 arme (" + ($lrm2.status // $lrm2_raw) + ")" else empty end)
+            ]
+          ) as $reasons
+        | {
+            quorum_ok: (
+              [$status[] | select(.id=="quorum") | .status][0] == "OK"
+            ),
+            fencing_status: ($fencing.status // "none"),
+            crm_status: ($master.status // "unknown"),
+            crm_state: ($master.state // "unknown"),
+            lrm_pve1_status: (
+              if ($pve1_on | not) then "offline (node powered off)"
+              else ($lrm1.status // "unknown")
+              end
+            ),
+            lrm_pve1_state: (
+              if ($pve1_on | not) then "offline"
+              else ($lrm1.state // "unknown")
+              end
+            ),
+            lrm_pve2_status: (
+              if ($pve2_on | not) then "offline (node powered off)"
+              else ($lrm2.status // "unknown")
+              end
+            ),
+            lrm_pve2_state: (
+              if ($pve2_on | not) then "offline"
+              else ($lrm2.state // "unknown")
+              end
+            ),
+            pve1_watchdog_standby: $pve1_wd_standby,
+            pve2_watchdog_standby: $pve2_wd_standby,
+            maintenance_nodes: $maint_nodes,
+            groups_configured: [ $groups[].group ],
+            resources_configured: ($res | length),
+            resources_active: ($active_res | length),
+            active_ha_sids: [ $active_res[].sid ],
+            active_crm_services_count: ($active_crm_services | length),
+            ha_resources_disarmed: $ha_disarmed,
+            lrm_stuck_active_nodes: $stuck_lrm_nodes,
+            resources_list: [
+              $res[] | . + {effective_state: (.state // "started")}
+            ],
+            safe_to_shutdown_nodes: (($reasons | length) == 0),
+            blocking_reasons: $reasons
+          }
+        '
+  delegate_to: "{{ first_online_node | default('localhost', true) }}"
+  become: true
+  register: raw_ha
+  changed_when: false
+  when: first_online_node != ''
+
+- name: "Sonde 3 - Enregistrement de l'etat HA"
+  ansible.builtin.set_fact:
+    ha_report: >-
+      {{
+        (raw_ha.stdout | from_json)
+        if (first_online_node != '')
+        else {
+          'quorum_ok': false,
+          'fencing_status': 'offline',
+          'crm_status': 'offline',
+          'crm_state': 'offline',
+          'lrm_pve1_status': 'offline (node powered off)',
+          'lrm_pve1_state': 'offline',
+          'lrm_pve2_status': 'offline (node powered off)',
+          'lrm_pve2_state': 'offline',
+          'pve1_watchdog_standby': true,
+          'pve2_watchdog_standby': true,
+          'maintenance_nodes': [],
+          'groups_configured': [],
+          'resources_configured': 0,
+          'resources_active': 0,
+          'active_ha_sids': [],
+          'active_crm_services_count': 0,
+          'ha_resources_disarmed': true,
+          'lrm_stuck_active_nodes': [],
+          'resources_list': [],
+          'safe_to_shutdown_nodes': true,
+          'blocking_reasons': []
+        }
+      }}

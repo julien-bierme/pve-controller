@@ -1,0 +1,11 @@
+---
+- name: "Module C2 - Extinction securisee d'un noeud Proxmox VE"
+  hosts: localhost
+  gather_facts: false
+  vars:
+    target_node: ""
+    stop_guests: "false"
+    allow_quorum_loss: "false"
+  tasks:
+    - name: "Execution de la brique d'extinction securisee"
+      ansible.builtin.include_tasks: ../tasks/task_shutdown_node.yml

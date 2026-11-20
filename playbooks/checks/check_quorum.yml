@@ -1,0 +1,202 @@
+---
+- name: "Sonde 2 - Auto-deblocage Quorum si 1 seul noeud en ligne est fige"
+  ansible.builtin.include_tasks: ../tasks/task_heal_quorum.yml
+  vars:
+    heal_target_node: "{{ first_online_node }}"
+  when:
+    - (first_online_node | default('')) != ''
+    - reachability_report.online_count == 1
+
+- name: "Sonde 2 - Auto-restauration corosync.conf + qdevice si qnetd (5403) est de retour"
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      CORO_LOCAL="/etc/corosync/corosync.conf"
+      CORO_MASTER="/etc/pve/corosync.conf"
+      CORO_REF="$CORO_LOCAL"
+      [ -f "$CORO_MASTER" ] && CORO_REF="$CORO_MASTER"
+      CORO_IP=$(awk '/device \{/ {d=1} d && /host:/ {print $2; exit}' "$CORO_REF" 2>/dev/null)
+
+      if [ -n "$CORO_IP" ] && timeout 2 bash -c "</dev/tcp/$CORO_IP/5403" 2>/dev/null
+      then
+        if ! grep -Eq "^[[:space:]]*device[[:space:]]*\{" "$CORO_LOCAL"
+        then
+          if [ -f "$CORO_MASTER" ] && grep -Eq "^[[:space:]]*device[[:space:]]*\{" "$CORO_MASTER"
+          then
+            cp "$CORO_MASTER" "$CORO_LOCAL"
+            corosync-cfgtool -R >/dev/null 2>&1 || true
+          elif [ -f "${CORO_LOCAL}.qdev.bak" ]
+          then
+            cp "${CORO_LOCAL}.qdev.bak" "$CORO_LOCAL"
+            corosync-cfgtool -R >/dev/null 2>&1 || true
+          fi
+        fi
+
+        EXP_NOW=$(pvecm status 2>/dev/null | sed -n 's/^[[:space:]]*Expected votes:[^0-9]*\([0-9][0-9]*\).*/\1/p' | head -n 1)
+        if [ "${EXP_NOW:-0}" -eq 1 ] && ! systemctl is-active --quiet pve-ha-lrm 2>/dev/null
+        then
+          systemctl restart corosync 2>/dev/null || true
+          sleep 2
+        fi
+
+        if ! systemctl is-active --quiet corosync-qdevice 2>/dev/null \
+          || ! pvecm status 2>/dev/null | awk '/\(local\)/ {print $3}' | grep -q "A,V"
+        then
+          systemctl restart corosync-qdevice 2>/dev/null || true
+          for I in $(seq 1 8)
+          do
+            pvecm status 2>/dev/null | awk '/\(local\)/ {print $3}' | grep -q "A,V" && break
+            sleep 1
+          done
+        fi
+
+        # Ultime rattrapage si Expected votes est reste bloque a 1 malgre device{}
+        EXP_AFTER=$(pvecm status 2>/dev/null | sed -n 's/^[[:space:]]*Expected votes:[^0-9]*\([0-9][0-9]*\).*/\1/p' | head -n 1)
+        ACTIVE_HA=$(pvesh get /cluster/ha/resources --output-format json 2>/dev/null | jq '[.[] | select((.state // "started") != "ignored" and (.state // "started") != "disabled" and (.state // "started") != "stopped")] | length' 2>/dev/null || echo 1)
+        if [ "${EXP_AFTER:-0}" -eq 1 ] && [ "${ACTIVE_HA:-1}" -eq 0 ]
+        then
+          systemctl restart corosync corosync-qdevice 2>/dev/null || true
+          sleep 3
+        fi
+      fi
+      exit 0
+  delegate_to: "{{ item }}"
+  become: true
+  loop: "{{ online_pve_nodes }}"
+  when: online_pve_nodes | length > 0
+  changed_when: false
+
+- name: "Sonde 2 - Verification du Quorum, du QDevice (5403 + A,V) et de /etc/pve"
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      PVECM_OUT=$(pvecm status 2>/dev/null || true)
+
+      QUORATE_BOOL="false"
+      echo "$PVECM_OUT" | grep -Eq "^[[:space:]]*Quorate:[[:space:]]+Yes" \
+        && QUORATE_BOOL="true"
+
+      PMXCFS_RW="false"
+      if mountpoint -q /etc/pve && [ "$QUORATE_BOOL" = "true" ]
+      then
+        PMXCFS_RW="true"
+      elif mountpoint -q /etc/pve && pgrep -fa "pmxcfs" 2>/dev/null | grep -q -- " -l"
+      then
+        PMXCFS_RW="true"
+      fi
+
+      QDEV_CONFIGURED="false"
+      CORO_CONF="/etc/corosync/corosync.conf"
+      [ -f /etc/pve/corosync.conf ] && CORO_CONF="/etc/pve/corosync.conf"
+      CORO_QDEV_IP=$(awk '/device \{/ {d=1} d && /host:/ {print $2; exit}' "$CORO_CONF" 2>/dev/null)
+      [ -n "$CORO_QDEV_IP" ] && QDEV_CONFIGURED="true"
+
+      QNETD_TCP_OK="false"
+      if [ -n "$CORO_QDEV_IP" ]
+      then
+        timeout 2 bash -c "</dev/tcp/$CORO_QDEV_IP/5403" 2>/dev/null \
+          && QNETD_TCP_OK="true"
+      fi
+
+      LOCAL_QDEV_FLAGS=$(echo "$PVECM_OUT" | awk '/\(local\)/ {print $3; exit}')
+      FLAG_AV_OK="false"
+      echo "$LOCAL_QDEV_FLAGS" | grep -q "A,V" && FLAG_AV_OK="true"
+
+      RAW_QDEV_VOTES=$(echo "$PVECM_OUT" | awk '/Qdevice/ && $1=="0x00000000" {print $2; exit}' | tr -cd '0-9')
+      [ -z "$RAW_QDEV_VOTES" ] && RAW_QDEV_VOTES=0
+
+      QDEV_ALIVE="false"
+      QDEV_EFFECTIVE_VOTES=0
+      if [ "$QNETD_TCP_OK" = "true" ] && [ "$FLAG_AV_OK" = "true" ] \
+        && [ "$RAW_QDEV_VOTES" -ge 1 ] 2>/dev/null
+      then
+        QDEV_ALIVE="true"
+        QDEV_EFFECTIVE_VOTES=$RAW_QDEV_VOTES
+      fi
+
+      EXPECTED_VOTES=$(echo "$PVECM_OUT" \
+        | sed -n 's/^[[:space:]]*Expected votes:[^0-9]*\([0-9][0-9]*\).*/\1/p' \
+        | head -n 1)
+      [ -z "$EXPECTED_VOTES" ] && EXPECTED_VOTES=0
+
+      TOTAL_VOTES=$(echo "$PVECM_OUT" \
+        | sed -n 's/^[[:space:]]*Total votes:[^0-9]*\([0-9][0-9]*\).*/\1/p' \
+        | head -n 1)
+      [ -z "$TOTAL_VOTES" ] && TOTAL_VOTES=0
+
+      QUORUM_NEEDED=$(echo "$PVECM_OUT" \
+        | sed -n 's/^[[:space:]]*Quorum:[^0-9]*\([0-9][0-9]*\).*/\1/p' \
+        | head -n 1)
+      [ -z "$QUORUM_NEEDED" ] && QUORUM_NEEDED=2
+
+      CLUSTER_JSON=$(pvesh get /cluster/status --output-format json 2>/dev/null || echo "[]")
+      echo "$CLUSTER_JSON" | jq empty 2>/dev/null || CLUSTER_JSON="[]"
+
+      echo "$CLUSTER_JSON" | jq \
+        --argjson quorate "$QUORATE_BOOL" \
+        --argjson rw "$PMXCFS_RW" \
+        --argjson qcfg "$QDEV_CONFIGURED" \
+        --arg qip "$CORO_QDEV_IP" \
+        --arg qflags "$LOCAL_QDEV_FLAGS" \
+        --argjson qtcp "$QNETD_TCP_OK" \
+        --argjson qvotes "$QDEV_EFFECTIVE_VOTES" \
+        --argjson qdev "$QDEV_ALIVE" \
+        --argjson exp_v "$EXPECTED_VOTES" \
+        --argjson tot_v "$TOTAL_VOTES" \
+        --argjson min_q "$QUORUM_NEEDED" \
+        '
+        ([.[] | select(.type=="node" and .online==1)] | length) as $online_nodes
+        | ($online_nodes + $qvotes) as $real_effective_votes
+        | {
+            quorate: $quorate,
+            pmxcfs_writable: $rw,
+            qdevice_configured: $qcfg,
+            qdevice_ip: $qip,
+            qdevice_flags: $qflags,
+            qdevice_tcp_5403_reachable: $qtcp,
+            qdevice_votes: $qvotes,
+            qdevice_alive: $qdev,
+            expected_votes: $exp_v,
+            total_votes: $tot_v,
+            effective_votes: $real_effective_votes,
+            quorum_needed: $min_q,
+            can_lose_one_node: (
+              $qdev and (($real_effective_votes - 1) >= $min_q)
+            ),
+            active_node_votes: $online_nodes,
+            nodes_seen: [
+              .[] | select(.type=="node")
+              | {name: .name, online: (.online == 1), ip: .ip}
+            ]
+          }
+        '
+  delegate_to: "{{ first_online_node | default('localhost', true) }}"
+  become: true
+  register: raw_quorum
+  changed_when: false
+  when: (first_online_node | default('')) != ''
+
+- name: "Sonde 2 - Enregistrement de l'etat du Quorum"
+  ansible.builtin.set_fact:
+    quorum_report: >-
+      {{
+        (raw_quorum.stdout | from_json)
+        if ((first_online_node | default('')) != '')
+        else {
+          'quorate': false,
+          'pmxcfs_writable': false,
+          'qdevice_configured': true,
+          'qdevice_ip': '',
+          'qdevice_flags': 'offline',
+          'qdevice_tcp_5403_reachable': false,
+          'qdevice_votes': 0,
+          'qdevice_alive': false,
+          'expected_votes': 0,
+          'total_votes': 0,
+          'effective_votes': 0,
+          'quorum_needed': 2,
+          'can_lose_one_node': false,
+          'active_node_votes': 0,
+          'nodes_seen': []
+        }
+      }}

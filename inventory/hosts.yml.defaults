@@ -1,0 +1,23 @@
+---
+all:
+  children:
+    controller:
+      hosts:
+        localhost:
+          ansible_connection: local
+          ansible_become: false
+    pve_cluster:
+      vars:
+        ansible_become: true
+        ansible_become_method: sudo
+        ansible_become_user: root
+        broadcast_address: "192.168.X.255"
+      hosts:
+        pve1:
+          ansible_host: 192.168.X.1
+          mac_address: "ab:cd:ef:gh:ij:kl"
+          expected_home_tag: "home-pve1"
+        pve2:
+          ansible_host: 192.168.X.2
+          mac_address: "mn:op:qr:st:uv:wx"
+          expected_home_tag: "home-pve2"

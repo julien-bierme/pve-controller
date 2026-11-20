@@ -1,0 +1,71 @@
+---
+- name: "Sonde 8 - Collecte des planifications et de l'historique des Backups (vzdump)"
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      BKP_CFG=$(pvesh get /cluster/backup --output-format json 2>/dev/null)
+      [ -z "$BKP_CFG" ] && BKP_CFG="[]"
+
+      TASKS_JSON=$(pvesh get /cluster/tasks --output-format json 2>/dev/null)
+      [ -z "$TASKS_JSON" ] && TASKS_JSON="[]"
+
+      jq -n \
+        --argjson cfg "$BKP_CFG" \
+        --argjson tasks "$TASKS_JSON" \
+        '{
+          schedules: [
+            $cfg[] | {
+              id: .id,
+              enabled: ((.enabled // 1) == 1),
+              storage: (.storage // "local"),
+              schedule: (.schedule // "daily"),
+              vmid: (if (.all // 0) == 1 then "Tous" else (.vmid // "Tous") end),
+              mode: (.mode // "snapshot"),
+              compress: (.compress // "zstd"),
+              repeat_missed: ((.repeat_missed // .["repeat-missed"] // 0) == 1)
+            }
+          ],
+          recent_runs: (
+            [
+              $tasks[]
+              | select(.type == "vzdump")
+              | {
+                  node: .node,
+                  vmid: (if (.id // "") == "" then "Lot/Tous" else (.id|tostring) end),
+                  starttime: (.starttime // 0),
+                  endtime: (.endtime // null),
+                  duration: (
+                    if .endtime != null and .starttime != null
+                    then (.endtime - .starttime)
+                    else null
+                    end
+                  ),
+                  status: (
+                    if .endtime == null then "RUNNING"
+                    else (.status // "UNKNOWN")
+                    end
+                  ),
+                  user: (.user // "")
+                }
+            ]
+            | sort_by(-.starttime)
+            | .[0:8]
+          )
+        }'
+  delegate_to: "{{ first_online_node | default('localhost', true) }}"
+  become: true
+  register: raw_backups
+  changed_when: false
+  when: first_online_node != ''
+
+- name: "Sonde 8 - Enregistrement du rapport des Backups"
+  ansible.builtin.set_fact:
+    backups_report: >-
+      {{
+        (raw_backups.stdout | from_json)
+        if (first_online_node != '')
+        else {
+          'schedules': [],
+          'recent_runs': []
+        }
+      }}

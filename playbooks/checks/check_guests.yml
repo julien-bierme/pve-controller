@@ -1,0 +1,175 @@
+---
+- name: "Sonde 5 - Verification des VM/CT, startup order, tags, locks et vraies taches"
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      VMS_JSON=$(pvesh get /cluster/resources --type vm \
+        --output-format json 2>/dev/null)
+      [ -z "$VMS_JSON" ] && VMS_JSON="[]"
+
+      TASKS_JSON=$(pvesh get /cluster/tasks \
+        --output-format json 2>/dev/null)
+      [ -z "$TASKS_JSON" ] && TASKS_JSON="[]"
+
+      ONLINE_JSON='{{ online_pve_nodes | to_json }}'
+
+      META_MAP="{}"
+      for CONF in /etc/pve/nodes/*/qemu-server/*.conf \
+                  /etc/pve/nodes/*/lxc/*.conf
+      do
+        [ -f "$CONF" ] || continue
+        VMID=$(basename "$CONF" .conf)
+        OB=0
+        grep -Eq "^onboot:\s*1" "$CONF" && OB=1
+        LOCK_VAL=$(awk -F': *' '/^lock:/ {print $2; exit}' "$CONF")
+        [ -z "$LOCK_VAL" ] && LOCK_VAL="none"
+        ORDER_VAL=$(sed -n 's/^startup:.*order=\([0-9]*\).*/\1/p' "$CONF" \
+          | head -n 1)
+        [ -z "$ORDER_VAL" ] && ORDER_VAL=9999
+        META_MAP=$(echo "$META_MAP" \
+          | jq \
+              --arg id "$VMID" \
+              --argjson ob "$OB" \
+              --arg lck "$LOCK_VAL" \
+              --argjson ord "$ORDER_VAL" \
+              '. + {($id): {onboot: $ob, lock: $lck, startup_order: $ord}}')
+      done
+
+      jq -n \
+        --argjson vms "$VMS_JSON" \
+        --argjson tasks "$TASKS_JSON" \
+        --argjson meta "$META_MAP" \
+        --argjson online "$ONLINE_JSON" \
+        '
+        (
+          [
+            $tasks[]
+            | select(.endtime == null)
+            | select((.node as $n | $online | index($n)) != null)
+            | select(
+                (.type // "")
+                | test("^(vncproxy|vncshell|termproxy|spiceproxy|spiceshell)$")
+                | not
+              )
+            | {upid: .upid, node: .node, type: .type, id: (.id // ""), user: .user}
+          ]
+        ) as $running_tasks
+        | (
+            [
+              $vms[]
+              | select((.template // 0) == 0)
+              | (.vmid | tostring) as $id
+              | ((.tags // "") | split(";")) as $tag_list
+              | (
+                  if ($tag_list | index("home-pve1")) then "pve1"
+                  elif ($tag_list | index("home-pve2")) then "pve2"
+                  else "unassigned"
+                  end
+                ) as $home
+              | ($meta[$id].lock // (.lock // "none")) as $guest_lock
+              | ($guest_lock != "none" and $guest_lock != "") as $is_lck
+              | (
+                  [ $running_tasks[] | select((.id | tostring) == $id) ] | length > 0
+                ) as $has_task
+              | {
+                  vmid: .vmid,
+                  name: .name,
+                  type: .type,
+                  current_node: .node,
+                  home_node: $home,
+                  on_home_node: (.node == $home),
+                  status: .status,
+                  onboot: ($meta[$id].onboot // 0),
+                  startup_order: ($meta[$id].startup_order // 9999),
+                  lock: $guest_lock,
+                  is_locked: $is_lck,
+                  is_orphan_lock: ($is_lck and ($has_task | not) and (($running_tasks | length) == 0)),
+                  tags: ($tag_list | map(select(length > 0)))
+                }
+            ]
+            | sort_by(.startup_order, .vmid)
+          ) as $guests
+        | {
+            total_guests: ($guests | length),
+            running_guests_total: (
+              [$guests[] | select(.status == "running")] | length
+            ),
+            running_guests_pve1: (
+              [
+                $guests[]
+                | select(.current_node == "pve1" and .status == "running")
+              ] | length
+            ),
+            running_guests_pve2: (
+              [
+                $guests[]
+                | select(.current_node == "pve2" and .status == "running")
+              ] | length
+            ),
+            all_consolidated_on_pve1: (
+              [$guests[] | select(.current_node != "pve1")] | length == 0
+            ),
+            all_consolidated_on_pve2: (
+              [$guests[] | select(.current_node != "pve2")] | length == 0
+            ),
+            all_on_home_node: (
+              [$guests[] | select(.on_home_node == false)] | length == 0
+            ),
+            missing_home_tag_vmids: [
+              $guests[] | select(.home_node == "unassigned") | .vmid
+            ],
+            locked_guests_count: (
+              [$guests[] | select(.is_locked == true)] | length
+            ),
+            locked_guests_vmids: [
+              $guests[] | select(.is_locked == true) | .vmid
+            ],
+            orphan_locked_guests: [
+              $guests[] | select(.is_orphan_lock == true)
+            ],
+            active_tasks_count: ($running_tasks | length),
+            active_tasks: $running_tasks,
+            blocking_reasons: [
+              (
+                $running_tasks[]
+                | "Tache Proxmox active : " + .type + " sur " + .node + " (ID " + (.id|tostring) + ")"
+              ),
+              (
+                $guests[]
+                | select(.is_locked == true)
+                | "Invite " + (.vmid|tostring) + " (" + .name + ") verrouille (lock=" + .lock + ")"
+              )
+            ],
+            guests: $guests
+          }
+        '
+  delegate_to: "{{ first_online_node | default('localhost', true) }}"
+  become: true
+  register: raw_guests
+  changed_when: false
+  when: first_online_node != ''
+
+- name: "Sonde 5 - Enregistrement de l'etat des invites"
+  ansible.builtin.set_fact:
+    guests_report: >-
+      {{
+        (raw_guests.stdout | from_json)
+        if (first_online_node != '')
+        else {
+          'total_guests': 0,
+          'running_guests_total': 0,
+          'running_guests_pve1': 0,
+          'running_guests_pve2': 0,
+          'all_consolidated_on_pve1': false,
+          'all_consolidated_on_pve2': false,
+          'all_on_home_node': false,
+          'missing_home_tag_vmids': [],
+          'locked_guests_count': 0,
+          'locked_guests_vmids': [],
+          'orphan_locked_guests': [],
+          'active_tasks_count': 0,
+          'active_tasks': [],
+          'blocking_reasons': [],
+          'guests': []
+        }
+      }}
