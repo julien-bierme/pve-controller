@@ -8,7 +8,23 @@
 stages:
 - test
 - secret-detection
+- deploy
 secret_detection:
   stage: secret-detection
 include:
 - template: Security/Secret-Detection.gitlab-ci.yml
+pages:
+  image: busybox:latest
+  stage: deploy
+  script:
+    - mkdir -p public
+    - cp -r demo/* public/
+  artifacts:
+    paths:
+      - public
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "web"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes:
+        - demo/**/*
+        - .gitlab-ci.yml
