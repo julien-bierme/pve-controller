@@ -2,6 +2,15 @@
 
 Orchestrateur léger (Ansible, Bash, Python WSGI, Nginx) destiné à piloter un cluster Proxmox VE bi-nœuds depuis un hôte de contrôle basse consommation (Raspberry Pi ou mini-PC Linux).
 
+## Démo 
+
+Ci-dessous le lien d'une démo de l'interface simulé : 
+
+[**Lien de la Demo simulé**](https://julienbm.gitlab.io/projet-personnel-proxmox-ve-interface-multi-mode-de-gestion-energetique-et-ha/)
+
+Reproduction statique fidèle de la console Raspberry Pi — aucune infrastructure réelle reliée.
+Les tests et journaux de logs sont largement simplifiés par rapport à la production.
+
 ## Problème résolu
 
 Sur un homelab Proxmox VE à 2 nœuds, on arbitre en permanence entre consommation électrique, redondance ZFS, haute disponibilité (HA) et stockage distribué (Ceph). `pve-controller` automatise les transitions d'état complètes sans intervention manuelle et sans casser le quorum ni les réplications.
