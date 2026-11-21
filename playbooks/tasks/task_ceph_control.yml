@@ -5,28 +5,38 @@
       - ceph_action in ['start', 'stop']
     fail_msg: "Parametre ceph_action invalide (attendu: start ou stop)"
 
-- name: "Ceph Start - Demarrage ordonne MON -> MGR -> OSD sur les noeuds Ceph"
+- name: "Ceph Start - Demasquage et demarrage ordonne MON -> MGR -> OSD"
   ansible.builtin.shell:
     executable: /bin/bash
     cmd: |
+      HOST_N=$(hostname)
+      systemctl unmask \
+        ceph.target ceph-mon.target ceph-mgr.target ceph-osd.target \
+        ceph-mds.target ceph-fuse.target \
+        ceph-mon@.service ceph-mgr@.service ceph-osd@.service \
+        ceph-volume@.service ceph-crash.service 2>/dev/null || true
+      systemctl daemon-reload
       systemctl enable ceph.target 2>/dev/null || true
+
       if [ "{{ ceph_nodes[item].is_mon | default(false) | lower }}" = "true" ]
       then
         systemctl enable ceph-mon.target 2>/dev/null || true
-        systemctl start ceph-mon.target
+        systemctl start ceph-mon.target "ceph-mon@${HOST_N}.service" 2>/dev/null || true
         sleep 2
       fi
       if [ "{{ ceph_nodes[item].is_mgr | default(false) | lower }}" = "true" ]
       then
         systemctl enable ceph-mgr.target 2>/dev/null || true
-        systemctl start ceph-mgr.target
+        systemctl start ceph-mgr.target "ceph-mgr@${HOST_N}.service" 2>/dev/null || true
         sleep 1
       fi
       if [ "{{ ((ceph_nodes[item].osd_disks | default([]) | length) > 0) | lower }}" = "true" ]
       then
+        ceph-volume lvm activate --all 2>/dev/null || true
         systemctl enable ceph-osd.target 2>/dev/null || true
         systemctl start ceph-osd.target
       fi
+      systemctl start ceph-crash.service 2>/dev/null || true
   delegate_to: "{{ item }}"
   become: true
   loop: "{{ ceph_nodes.keys() | list }}"
@@ -113,15 +123,20 @@
     - (first_online_node | default('')) != ''
   changed_when: true
 
-- name: "Ceph Stop - Arret propre OSD -> MGR -> MON et mise en veille HDD optionnelle"
+- name: "Ceph Stop - Arret propre, masquage anti-boot et mise en veille HDD"
   ansible.builtin.shell:
     executable: /bin/bash
     cmd: |
       systemctl stop ceph-osd.target 2>/dev/null || true
       sleep 2
-      systemctl stop ceph-mgr.target 2>/dev/null || true
-      systemctl stop ceph-mon.target 2>/dev/null || true
-      systemctl disable ceph.target ceph-mon.target ceph-mgr.target ceph-osd.target 2>/dev/null || true
+      systemctl stop ceph-mgr.target ceph-mon.target ceph-mds.target ceph-fuse.target ceph-crash.service ceph.target 2>/dev/null || true
+      systemctl disable ceph.target ceph-mon.target ceph-mgr.target ceph-osd.target ceph-mds.target ceph-fuse.target ceph-crash.service 2>/dev/null || true
+      systemctl mask \
+        ceph.target ceph-mon.target ceph-mgr.target ceph-osd.target \
+        ceph-mds.target ceph-fuse.target \
+        ceph-mon@.service ceph-mgr@.service ceph-osd@.service \
+        ceph-volume@.service ceph-crash.service 2>/dev/null || true
+      systemctl daemon-reload
 
       if [ "{{ ceph_spindown_hdd_when_stopped | default(true) | lower }}" = "true" ] && command -v hdparm >/dev/null 2>&1
       then

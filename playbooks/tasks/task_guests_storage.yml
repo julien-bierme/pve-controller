@@ -297,7 +297,7 @@
   when:
     - ceph_enabled | default(false) | bool
     - storage_direction == 'to_local'
-    - (restore_repl_raw.stdout | default('[]') | from_json | selectattr('action', 'equalto', 'recreate_job') | list | length) > 0
+    - (restore_repl_raw.stdout | default('[]') | from_json | selectattr('action', 'defined') | selectattr('action', 'equalto', 'recreate_job') | list | length) > 0
   changed_when: true
 
 - name: "Storage Move (to_local) - Nettoyage de state/ceph_saved_repl.json apres restauration"
