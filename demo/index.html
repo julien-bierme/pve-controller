@@ -1,0 +1,1825 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Console d'Administration Proxmox VE — Démo</title>
+  <style>
+    :root {
+      --bg-page: #f1f5f9;
+      --bg-panel: #ffffff;
+      --bg-control: #f8fafc;
+      --border: #cbd5e1;
+      --border-light: #e2e8f0;
+      --text: #0f172a;
+      --text-muted: #475569;
+      --primary: #1d4ed8;
+      --primary-hover: #1e40af;
+      --success: #15803d;
+      --danger: #b91c1c;
+      --warn-bg: #fef3c7;
+      --warn-border: #f59e0b;
+    }
+
+    * { box-sizing: border-box; margin: 0px; padding: 0px; }
+
+    body {
+      background-color: var(--bg-page);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      font-size: 13px;
+      line-height: 1.45;
+      padding-bottom: 40px;
+    }
+
+    /* Fine barre de controle de la simulation (ne modifie pas le design de la console) */
+    .demo-bar {
+      background-color: rgb(30, 41, 59);
+      color: rgb(226, 232, 240);
+      border-bottom: 1px solid rgb(51, 65, 85);
+      padding: 6px 24px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
+      font-size: 12px;
+    }
+    .demo-bar-left {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .demo-bar-actions {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .demo-btn {
+      background-color: rgb(51, 65, 85);
+      border: 1px solid rgb(100, 116, 139);
+      color: rgb(248, 250, 252);
+      border-radius: 3px;
+      padding: 3px 9px;
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .demo-btn:hover:not(:disabled) { background-color: rgb(71, 85, 105); }
+    .demo-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+
+    .topbar {
+      background-color: rgb(15, 23, 42);
+      color: rgb(255, 255, 255);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 12px 24px;
+      border-bottom: 2px solid rgb(30, 41, 59);
+      flex-wrap: wrap;
+      gap: 10px;
+    }
+
+    .topbar-left { display: flex; align-items: baseline; gap: 16px; flex-wrap: wrap; }
+
+    .app-title { font-size: 15px; font-weight: 700; letter-spacing: 0.4px; }
+
+    .topbar-meta { color: rgb(148, 163, 184); font-size: 12px; }
+
+    .topbar-right { display: flex; gap: 8px; flex-wrap: wrap; }
+
+    .page {
+      max-width: 1360px;
+      margin: 16px auto;
+      padding: 0px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    .panel {
+      background-color: var(--bg-panel);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+    }
+
+    .panel-header {
+      background-color: rgb(248, 250, 252);
+      border-bottom: 1px solid var(--border);
+      padding: 10px 16px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 10px;
+    }
+
+    .panel-header h2 { font-size: 14px; font-weight: 700; color: rgb(30, 41, 59); }
+
+    .panel-body { padding: 14px 16px; }
+
+    .split-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
+
+    @media (max-width: 980px) {
+      .split-2 { grid-template-columns: 1fr; }
+    }
+
+    .block-title {
+      font-size: 12px;
+      font-weight: 700;
+      text-transform: uppercase;
+      color: var(--text-muted);
+      margin-bottom: 8px;
+      padding-bottom: 4px;
+      border-bottom: 1px solid var(--border-light);
+    }
+
+    .mt-8 { margin-top: 8px; }
+
+    .mt-16 { margin-top: 16px; }
+
+    .hidden { display: none !important; }
+
+    .kv-table, .data-table { width: 100%; border-collapse: collapse; }
+
+    .kv-table th, .kv-table td {
+      border: 1px solid var(--border-light);
+      padding: 7px 10px;
+      text-align: left;
+      vertical-align: top;
+    }
+
+    .kv-table th {
+      width: 38%;
+      background-color: rgb(248, 250, 252);
+      color: var(--text-muted);
+      font-weight: 600;
+    }
+
+    .data-table th, .data-table td {
+      border: 1px solid var(--border-light);
+      padding: 7px 10px;
+      text-align: left;
+    }
+
+    .data-table th {
+      background-color: rgb(248, 250, 252);
+      color: var(--text-muted);
+      font-size: 12px;
+      font-weight: 700;
+    }
+
+    .col-action { width: 170px; text-align: center !important; }
+
+    .muted-cell { color: var(--text-muted); padding: 12px; text-align: center !important; }
+
+    .control-block {
+      background-color: var(--bg-control);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 14px;
+    }
+
+    .options-group {
+      background-color: rgb(255, 255, 255);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 10px 12px;
+      margin-bottom: 14px;
+    }
+
+    .options-group-title {
+      font-size: 12px;
+      font-weight: 700;
+      color: rgb(30, 41, 59);
+      margin-bottom: 8px;
+    }
+
+    .option-row {
+      display: flex;
+      align-items: flex-start;
+      gap: 8px;
+      padding: 5px 0px;
+      cursor: pointer;
+    }
+
+    .option-row input[type="checkbox"] { margin-top: 2px; }
+
+    .option-warn {
+      background-color: var(--warn-bg);
+      border: 1px solid var(--warn-border);
+      border-radius: 4px;
+      padding: 6px 8px;
+      margin-top: 4px;
+    }
+
+    .btn {
+      border: 1px solid transparent;
+      border-radius: 4px;
+      cursor: pointer;
+      font-size: 12px;
+      font-weight: 600;
+      padding: 7px 12px;
+      text-decoration: none;
+      display: inline-block;
+    }
+
+    .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+
+    .btn-action { background-color: var(--primary); color: rgb(255, 255, 255); }
+
+    .btn-action:hover:not(:disabled) { background-color: var(--primary-hover); }
+
+    .btn-secondary {
+      background-color: rgb(255, 255, 255);
+      border-color: var(--border);
+      color: var(--text);
+    }
+
+    .btn-secondary:hover:not(:disabled) { background-color: rgb(241, 245, 249); }
+
+    .btn-success { background-color: var(--success); color: rgb(255, 255, 255); }
+
+    .btn-danger { background-color: var(--danger); color: rgb(255, 255, 255); }
+
+    .mode-buttons-list { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+
+    @media (max-width: 600px) {
+      .mode-buttons-list { grid-template-columns: 1fr; }
+    }
+
+    .btn-mode {
+      background-color: rgb(255, 255, 255);
+      border: 2px solid rgb(148, 163, 184);
+      border-radius: 4px;
+      cursor: pointer;
+      padding: 9px 12px;
+      text-align: left;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+
+    .btn-mode:hover:not(:disabled) {
+      border-color: var(--primary);
+      background-color: rgb(239, 246, 255);
+    }
+
+    .btn-mode.active-mode {
+      border-color: var(--success);
+      background-color: rgb(220, 252, 231);
+    }
+
+    .btn-mode:disabled { opacity: 0.5; cursor: not-allowed; }
+
+    .btn-mode-title { font-size: 13px; font-weight: 700; color: var(--text); }
+
+    .btn-mode-sub { font-size: 11px; color: var(--text-muted); }
+
+    .server-box {
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 12px;
+      background-color: rgb(255, 255, 255);
+    }
+
+    .server-box-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 10px;
+    }
+
+    .server-box-actions {
+      margin-top: 12px;
+      padding-top: 10px;
+      border-top: 1px solid var(--border-light);
+      display: flex;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .header-inline-controls {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      flex-wrap: wrap;
+    }
+
+    .inline-chk {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      cursor: pointer;
+      font-size: 12px;
+      font-weight: 500;
+    }
+
+    .status-pill {
+      border-radius: 3px;
+      font-size: 11px;
+      font-weight: 700;
+      padding: 2px 7px;
+      text-transform: uppercase;
+      display: inline-block;
+    }
+
+    .pill-ok { background-color: rgb(220, 252, 231); color: rgb(22, 101, 52); }
+
+    .pill-warn { background-color: rgb(254, 243, 199); color: rgb(146, 64, 14); }
+
+    .pill-danger { background-color: rgb(254, 226, 226); color: rgb(153, 27, 27); }
+
+    .pill-info { background-color: rgb(219, 234, 254); color: rgb(30, 64, 175); }
+
+    .pill-neutral { background-color: rgb(226, 232, 240); color: rgb(51, 65, 85); }
+
+    .status-banner {
+      background-color: rgb(239, 246, 255);
+      border: 1px solid rgb(147, 197, 253);
+      border-radius: 4px;
+      padding: 10px 16px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 10px;
+    }
+
+    .status-banner-left { display: flex; align-items: center; gap: 10px; }
+
+    .dot-pulse {
+      width: 10px;
+      height: 10px;
+      background-color: var(--primary);
+      border-radius: 50%;
+      display: inline-block;
+      animation: pulse 1s infinite ease-in-out;
+    }
+
+    @keyframes pulse {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.4; transform: scale(0.8); }
+    }
+
+    .schedules-summary {
+      background-color: rgb(248, 250, 252);
+      border: 1px solid var(--border-light);
+      border-radius: 4px;
+      padding: 8px 10px;
+      font-size: 12px;
+    }
+
+    .log-viewer {
+      background-color: rgb(15, 23, 42);
+      color: rgb(226, 232, 240);
+      border-radius: 4px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+      line-height: 1.5;
+      height: 320px;
+      overflow-y: auto;
+      padding: 12px;
+      white-space: pre-wrap;
+    }
+
+    .compliance-alert {
+      background-color: rgb(254, 242, 242);
+      border-bottom: 2px solid rgb(220, 38, 38);
+      color: rgb(153, 27, 27);
+      padding: 12px 16px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+
+    .compliance-alert-text strong { font-size: 13px; display: block; margin-bottom: 4px; }
+
+    .compliance-list { margin-left: 18px; font-size: 12px; font-weight: 600; }
+  </style>
+</head>
+<body>
+  <div class="demo-bar">
+    <div class="demo-bar-left">
+      <span class="status-pill pill-warn">DÉMO SIMULÉE</span>
+      <span><b>Reproduction statique fidèle de la console Raspberry Pi — aucune infrastructure réelle reliée.
+	             <br>Les tests et journaux de logs sont largement simplifiés par rapport à la production.</b>
+      </span>
+    </div>
+    <div class="demo-bar-actions">
+      <button id="btn-demo-idle" class="demo-btn" type="button">Simuler extinction auto (Idle ECO+)</button>
+      <button id="btn-demo-reset" class="demo-btn" type="button">Réinitialiser l'anomalie de départ</button>
+    </div>
+  </div>
+
+  <header class="topbar">
+    <div class="topbar-left">
+      <span class="app-title">INFRASTRUCTURE PROXMOX VE</span>
+      <span id="last-audit-time" class="topbar-meta">Dernier relevé : --</span>
+      <span id="probe-live-badge" class="status-pill pill-info hidden">Verification en cours (0s)</span>
+    </div>
+    <div class="topbar-right">
+      <button id="btn-probe" class="btn btn-action" type="button">
+        Actualiser l'état (Sonde)
+      </button>
+      <button id="btn-unlock" class="btn btn-secondary" type="button">
+        Purger les verrous
+      </button>
+    </div>
+  </header>
+
+  <main class="page">
+    <!-- Bandeau d'execution en cours -->
+    <div id="job-banner" class="status-banner hidden">
+      <div class="status-banner-left">
+        <span class="dot-pulse"></span>
+        <strong id="job-label">Opération en cours...</strong>
+        <span id="job-elapsed">(0s)</span>
+      </div>
+      <div id="pending-web-open" class="hidden">
+        <a id="pending-web-link" href="#demo-yunohost" class="btn btn-success">
+          Ouvrir l'application Web
+        </a>
+      </div>
+    </div>
+
+    <!-- SECTION 1 : Applications Web & Conteneurs surveilles -->
+    <section class="panel">
+      <div class="panel-header">
+        <h2>1. Accès aux Applications hébergées (Réveil &amp; Démarrage auto)</h2>
+      </div>
+      <div class="panel-body">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Service / CT</th>
+              <th>Serveur Porteur</th>
+              <th>État Port Web</th>
+              <th>Trafic Réseau</th>
+              <th>Activité / Condition de veille Eco</th>
+              <th class="col-action">Action</th>
+            </tr>
+          </thead>
+          <tbody id="web-guests-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- SECTION 2 : Mode du Cluster (Etat a gauche / Commandes a droite) -->
+    <section class="panel">
+      <div class="panel-header">
+        <h2>2. Gestion du Mode de Fonctionnement du Cluster</h2>
+        <div class="header-inline-controls">
+          <span id="compliance-badge" class="status-pill pill-danger">ÉTAT NON CONFORME</span>
+          <span id="active-mode-badge" class="status-pill pill-info">MODE ACTIF : ECO_PLUS</span>
+        </div>
+      </div>
+      <!-- Bandeau rouge si l'etat actuel ne correspond pas au mode selectionne -->
+      <div id="compliance-alert-box" class="compliance-alert">
+        <div class="compliance-alert-text">
+          <strong>ÉTAT ACTUEL NON CONFORME AU MODE SÉLECTIONNÉ :</strong>
+          <ul id="compliance-reasons-list" class="compliance-list"></ul>
+        </div>
+        <button id="btn-restore-mode" class="btn btn-danger" type="button">
+          Remettre comme le mode sélectionné le veut
+        </button>
+      </div>
+      <div class="panel-body split-2">
+        <!-- Colonne gauche : Lecture seule (Ce que fait le mode actuel) -->
+        <div class="info-block">
+          <h3 class="block-title">Règles appliquées par le mode en cours</h3>
+          <table class="kv-table">
+            <tbody>
+              <tr>
+                <th>Alimentation des serveurs</th>
+                <td id="sum-nodes">--</td>
+              </tr>
+              <tr>
+                <th>Placement des CT / VM</th>
+                <td id="sum-guests">--</td>
+              </tr>
+              <tr>
+                <th>Réplication ZFS (pvesr)</th>
+                <td id="sum-repl">--</td>
+              </tr>
+              <tr>
+                <th>Haute Disponibilité (HA)</th>
+                <td id="sum-ha">--</td>
+              </tr>
+              <tr>
+                <th>Extinction automatique (Idle)</th>
+                <td id="sum-idle">--</td>
+              </tr>
+            </tbody>
+          </table>
+
+          <h3 class="block-title mt-16">Vérifications &amp; Bloqueurs détectés</h3>
+          <table class="kv-table">
+            <tbody>
+              <tr>
+                <th>Quorum &amp; /etc/pve</th>
+                <td id="st-quorum-full">--</td>
+              </tr>
+              <tr>
+                <th>QDevice (Port 5403)</th>
+                <td id="st-qdevice">--</td>
+              </tr>
+              <tr>
+                <th>Bloqueurs HA / Watchdogs</th>
+                <td id="blk-ha">--</td>
+              </tr>
+              <tr>
+                <th>Bloqueurs Tâches / Locks</th>
+                <td id="blk-guests">--</td>
+              </tr>
+              <tr>
+                <th>Stockage Ceph (RBD)</th>
+                <td id="st-ceph">--</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <!-- Colonne droite : Zone d'action (Options + Boutons de bascule) -->
+        <div class="control-block">
+          <h3 class="block-title">Commander un changement de mode</h3>
+
+          <div class="options-group">
+            <div class="options-group-title">
+              Étape A — Options à appliquer lors de la bascule :
+            </div>
+            <label class="option-row">
+              <input type="checkbox" id="opt-keep-running">
+              <span>
+                <strong>Conserver les CT/VM allumés</strong>
+                (ne pas éteindre ceux qui ont <code>onboot=0</code>)
+              </span>
+            </label>
+            <label class="option-row">
+              <input type="checkbox" id="opt-allow-quorum" checked>
+              <span>
+                <strong>Autoriser le repli Quorum mono-nœud</strong>
+                (<code>pvecm expected 1</code> si le QDevice est éteint)
+              </span>
+            </label>
+            <label class="option-row option-warn">
+              <input type="checkbox" id="opt-force-mode">
+              <span>
+                <strong>Forcer le changement de mode (<code>--force</code>)</strong>
+                (déverrouiller les locks et ignorer les erreurs non-fatales)
+              </span>
+            </label>
+          </div>
+
+          <div class="options-group-title">
+            Étape B — Choisir et appliquer le mode cible :
+          </div>
+          <div class="mode-buttons-list">
+            <button class="btn-mode" data-mode="eco_plus" type="button">
+              <span class="btn-mode-title">Appliquer Mode ECO +</span>
+              <span class="btn-mode-sub">
+                Tout sur PVE1, PVE2 éteint, veille auto PVE1 si inactif
+              </span>
+            </button>
+            <button class="btn-mode" data-mode="eco" type="button">
+              <span class="btn-mode-title">Appliquer Mode ECO</span>
+              <span class="btn-mode-sub">
+                CT sur leur nœud nominal, veille auto indépendante PVE1 / PVE2
+              </span>
+            </button>
+            <button class="btn-mode" data-mode="pve1" type="button">
+              <span class="btn-mode-title">Appliquer Mode PVE1 SEUL</span>
+              <span class="btn-mode-sub">
+                Tout sur PVE1 allumé 24/7, PVE2 éteint
+              </span>
+            </button>
+            <button class="btn-mode" data-mode="pve2" type="button">
+              <span class="btn-mode-title">Appliquer Mode PVE2 SEUL</span>
+              <span class="btn-mode-sub">
+                Tout sur PVE2 allumé 24/7, PVE1 éteint
+              </span>
+            </button>
+            <button class="btn-mode" data-mode="replication" type="button">
+              <span class="btn-mode-title">Appliquer Mode RÉPLICATION</span>
+              <span class="btn-mode-sub">
+                PVE1 + PVE2 allumés 24/7, réplication ZFS active, HA désarmée
+              </span>
+            </button>
+            <button class="btn-mode" data-mode="ha" type="button">
+              <span class="btn-mode-title">Appliquer Mode HAUTE DISPO (HA)</span>
+              <span class="btn-mode-sub">
+                PVE1 + PVE2 allumés 24/7, réplication ZFS + HA active
+              </span>
+            </button>
+            <button class="btn-mode" data-mode="ceph" type="button">
+              <span class="btn-mode-title">Appliquer Mode CEPH + HA</span>
+              <span class="btn-mode-sub">
+                PVE1 + PVE2 24/7, disques sur Ceph RBD, HA active (hors-HA en ZFS)
+              </span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 3 : Serveurs Physiques PVE1 & PVE2 -->
+    <section class="panel">
+      <div class="panel-header">
+        <h2>3. État et Contrôle Électrique des Serveurs (PVE1 &amp; PVE2)</h2>
+        <div class="header-inline-controls">
+          <label class="inline-chk">
+            <input type="checkbox" id="opt-stop-guests" checked>
+            <span>Option d'extinction : Arrêter proprement les CT/VM du serveur avant coupure</span>
+          </label>
+          <button id="btn-wake-all" class="btn btn-secondary" type="button">
+            Réveiller PVE1 + PVE2 (WoL)
+          </button>
+        </div>
+      </div>
+      <div class="panel-body split-2">
+        <!-- Serveur PVE1 -->
+        <div class="server-box">
+          <div class="server-box-head">
+            <h3>Serveur PVE1</h3>
+            <span id="badge-pve1" class="status-pill pill-ok">ALLUMÉ</span>
+          </div>
+          <table class="kv-table">
+            <tbody>
+              <tr><th>Adresse IP / Services</th><td id="info-pve1">--</td></tr>
+              <tr><th>Statut Watchdog LRM</th><td id="lrm-pve1">--</td></tr>
+              <tr><th>CT/VM en cours / Uptime</th><td id="vm-up-pve1">--</td></tr>
+              <tr><th>Condition de veille Eco</th><td id="blk-idle-pve1">--</td></tr>
+            </tbody>
+          </table>
+          <div class="server-box-actions">
+            <button id="btn-wake-pve1" class="btn btn-success" type="button">
+              Allumer PVE1 (Wake-on-LAN)
+            </button>
+            <button id="btn-off-pve1" class="btn btn-danger" type="button">
+              Éteindre PVE1
+            </button>
+          </div>
+        </div>
+
+        <!-- Serveur PVE2 -->
+        <div class="server-box">
+          <div class="server-box-head">
+            <h3>Serveur PVE2</h3>
+            <span id="badge-pve2" class="status-pill pill-ok">ALLUMÉ</span>
+          </div>
+          <table class="kv-table">
+            <tbody>
+              <tr><th>Adresse IP / Services</th><td id="info-pve2">--</td></tr>
+              <tr><th>Statut Watchdog LRM</th><td id="lrm-pve2">--</td></tr>
+              <tr><th>CT/VM en cours / Uptime</th><td id="vm-up-pve2">--</td></tr>
+              <tr><th>Condition de veille Eco</th><td id="blk-idle-pve2">--</td></tr>
+            </tbody>
+          </table>
+          <div class="server-box-actions">
+            <button id="btn-wake-pve2" class="btn btn-success" type="button">
+              Allumer PVE2 (Wake-on-LAN)
+            </button>
+            <button id="btn-off-pve2" class="btn btn-danger" type="button">
+              Éteindre PVE2
+            </button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 4 : Replications ZFS & Sauvegardes -->
+    <section class="panel">
+      <div class="panel-header">
+        <h2>4. État des Réplications ZFS (pvesr) &amp; Sauvegardes (vzdump)</h2>
+        <div class="header-inline-controls">
+          <button id="btn-daily-maint" class="btn btn-action" type="button">
+            Lancer Réplication + Backup maintenant
+          </button>
+        </div>
+      </div>
+      <div class="panel-body split-2">
+        <div>
+          <h3 class="block-title">Jobs de Réplication ZFS configurés</h3>
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Job / CT</th>
+                <th>Direction</th>
+                <th>Horaire</th>
+                <th>Dernière Sync</th>
+                <th>Durée</th>
+                <th>Statut</th>
+              </tr>
+            </thead>
+            <tbody id="repl-tbody"></tbody>
+          </table>
+        </div>
+
+        <div>
+          <h3 class="block-title">Planifications Backup &amp; Dernières Exécutions</h3>
+          <div id="backup-schedules-box" class="schedules-summary">
+            Planification : Stockage=local-backups-pve2 | Horaire=6:00 | Invités=100 | Repeat-missed=Non
+          </div>
+          <table class="data-table mt-8">
+            <thead>
+              <tr>
+                <th>Date / Heure</th>
+                <th>VMID</th>
+                <th>Nœud</th>
+                <th>Origine</th>
+                <th>Durée</th>
+                <th>Statut</th>
+              </tr>
+            </thead>
+            <tbody id="backups-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 5 : Inventaire des CT / VM -->
+    <section class="panel">
+      <div class="panel-header">
+        <h2>5. Inventaire des Conteneurs (LXC) &amp; Machines Virtuelles (QEMU)</h2>
+      </div>
+      <div class="panel-body">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>VMID</th>
+              <th>Nom</th>
+              <th>Type</th>
+              <th>État</th>
+              <th>Serveur Actuel</th>
+              <th>Serveur Nominal (Tag)</th>
+              <th>Démarrage Auto (Onboot)</th>
+              <th>Ordre</th>
+              <th>Verrou</th>
+            </tr>
+          </thead>
+          <tbody id="guests-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- SECTION 6 : Journal d'execution -->
+    <section class="panel">
+      <div class="panel-header">
+        <div class="header-inline-controls">
+          <h2>6. Journal d'Exécution</h2>
+          <span id="log-status-badge" class="status-pill pill-neutral">PRÊT</span>
+        </div>
+        <div class="header-inline-controls">
+          <label class="inline-chk">
+            <input type="checkbox" id="opt-log-simple" checked>
+            <span>Vue simplifiée (Étapes clés uniquement)</span>
+          </label>
+          <label class="inline-chk">
+            <input type="checkbox" id="opt-log-autoscroll" checked>
+            <span>Défilement automatique en bas</span>
+          </label>
+        </div>
+      </div>
+      <div class="panel-body">
+        <pre id="ansible-log-output" class="log-viewer"></pre>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    (function () {
+      "use strict";
+
+      var MODE_SUMMARIES = {
+        eco_plus: {
+          nodes: "PVE1 a la demande, PVE2 eteint",
+          guests: "Tous les CT/VM consolides sur PVE1 (onboot=1 actifs)",
+          repl: "Suspendue (pvesr.timer arrete)",
+          ha: "Desarmee (Watchdogs LRM en standby)",
+          idle: "Active : PVE1 et ses CT s'eteignent si inactifs"
+        },
+        eco: {
+          nodes: "PVE1 et PVE2 allumes ensemble ou eteints ensemble",
+          guests: "CT/VM repartis sur leur serveur nominal (home-pveX)",
+          repl: "Synchronisation ZFS avant chaque extinction",
+          ha: "Desarmee (Watchdogs LRM en standby)",
+          idle: "Active : PVE1 + PVE2 s'eteignent ensemble si inactifs"
+        },
+        pve1: {
+          nodes: "PVE1 allume en permanence, PVE2 eteint",
+          guests: "Tous les CT/VM consolides sur PVE1 (onboot=1 actifs)",
+          repl: "Suspendue (pvesr.timer arrete)",
+          ha: "Desarmee (Watchdogs LRM en standby)",
+          idle: "Desactivee (PVE1 reste allume 24/7)"
+        },
+        pve2: {
+          nodes: "PVE2 allume en permanence, PVE1 eteint",
+          guests: "Tous les CT/VM consolides sur PVE2 (onboot=1 actifs)",
+          repl: "Suspendue (pvesr.timer arrete)",
+          ha: "Desarmee (Watchdogs LRM en standby)",
+          idle: "Desactivee (PVE2 reste allume 24/7)"
+        },
+        replication: {
+          nodes: "PVE1 et PVE2 allumes en permanence",
+          guests: "CT/VM repartis sur leur serveur nominal (home-pveX)",
+          repl: "Active (timers ZFS pvesr automatiques)",
+          ha: "Desarmee (Watchdogs LRM en standby)",
+          idle: "Desactivee (Serveurs allumes 24/7)"
+        },
+        ha: {
+          nodes: "PVE1 et PVE2 allumes en permanence",
+          guests: "CT/VM repartis sur leur serveur nominal avec bascule",
+          repl: "Active (pre-requis ZFS pour bascule HA)",
+          ha: "Active (CRM et Watchdogs LRM armes sur tes ressources)",
+          idle: "Desactivee (Haute disponibilite permanente)"
+        },
+        ceph: {
+          nodes: "PVE1 et PVE2 allumes en permanence",
+          guests: "rootfs des invites HA deplace sur Ceph RBD (mp* conserves sur ZFS)",
+          repl: "Active pour les invites hors-HA (ZFS), exclue (replicate=0) sur Ceph",
+          ha: "Active sur stockage partage Ceph (bascule sans perte)",
+          idle: "Desactivee (Cluster Ceph permanent)"
+        }
+      };
+
+      var STATE = null;
+      var JOB_RUNNING = false;
+      var JOB_TIMER = null;
+      var JOB_START_MS = 0;
+      var RAW_LOG_LINES = [];
+
+      function FN_PAD(N) { return (N < 10 ? "0" : "") + N; }
+
+      function FN_ISO_NOW() {
+        var D = new Date();
+        return D.getFullYear() + "-" + FN_PAD(D.getMonth() + 1) + "-" + FN_PAD(D.getDate()) +
+          "T" + FN_PAD(D.getHours()) + ":" + FN_PAD(D.getMinutes()) + ":" + FN_PAD(D.getSeconds()) + "+00:00";
+      }
+
+      function FN_LOG_DATE() {
+        var D = new Date();
+        return D.getFullYear() + "-" + FN_PAD(D.getMonth() + 1) + "-" + FN_PAD(D.getDate()) +
+          " " + FN_PAD(D.getHours()) + ":" + FN_PAD(D.getMinutes()) + ":" + FN_PAD(D.getSeconds());
+      }
+
+      function FN_SHORT_DATE() {
+        var D = new Date();
+        return FN_PAD(D.getDate()) + "/" + FN_PAD(D.getMonth() + 1) + " " +
+          FN_PAD(D.getHours()) + ":" + FN_PAD(D.getMinutes());
+      }
+
+      function FN_PVE_DATE() {
+        return new Date().toUTCString().replace(" GMT", "");
+      }
+
+      function FN_CREER_ETAT_INITIAL_ANOMALIE() {
+        return {
+          active_mode: "eco_plus",
+          last_audit: FN_ISO_NOW(),
+          pve1: {
+            online: true,
+            ip: "192.168.10.1",
+            uptime: "3h 26m",
+            hdd_state: "active/idle",
+            idle_reason: "Action recente il y a 92s (< 900s) | CT 100 (YunoHost) actif : Activite Web Nginx recente (< 300s)"
+          },
+          pve2: {
+            online: true,
+            ip: "192.168.10.2",
+            uptime: "3h 02m",
+            hdd_state: "active/idle",
+            idle_reason: "Action recente il y a 92s (< 900s) | Watchdog HA actif"
+          },
+          ha_armed: true,
+          repl_enabled: true,
+          repl_last_sync: FN_SHORT_DATE() + " (il y a 8m 0s)",
+          repl_duration: "8s",
+          backups: [],
+          ceph: {
+            enabled: true,
+            running: true,
+            health: "HEALTH_OK",
+            up_osds: 2,
+            num_osds: 2
+          },
+          guests: [
+            {
+              vmid: 100,
+              name: "yunohost",
+              display: "YunoHost",
+              desc: "Nextcloud, Vaultwarden, Syncthing",
+              type: "lxc",
+              ip: "192.168.20.1",
+              status: "running",
+              node: "pve1",
+              home: "pve1",
+              onboot: 1,
+              ha: false,
+              web: true,
+              net_kbps: 5,
+              storage: "zfs-ssd-fast",
+              lock: "Aucun"
+            },
+            {
+              vmid: 102,
+              name: "test",
+              display: "test",
+              desc: "",
+              type: "lxc",
+              ip: "",
+              status: "stopped",
+              node: "pve2",
+              home: "pve2",
+              onboot: 0,
+              ha: false,
+              web: false,
+              net_kbps: 0,
+              storage: "zfs-ssd-fast",
+              lock: "Aucun"
+            },
+            {
+              vmid: 103,
+              name: "test2",
+              display: "test2",
+              desc: "",
+              type: "lxc",
+              ip: "",
+              status: "stopped",
+              node: "pve2",
+              home: "pve2",
+              onboot: 0,
+              ha: true,
+              web: false,
+              net_kbps: 0,
+              storage: "ceph-rbd",
+              lock: "Aucun"
+            }
+          ]
+        };
+      }
+
+      function FN_ON_CEPH() {
+        return STATE.guests.filter(function (g) { return g.storage === "ceph-rbd"; });
+      }
+
+      function FN_ONLINE_COUNT() {
+        return (STATE.pve1.online ? 1 : 0) + (STATE.pve2.online ? 1 : 0);
+      }
+
+      function FN_CALC_COMPLIANCE() {
+        var M = STATE.active_mode;
+        var P1 = STATE.pve1.online;
+        var P2 = STATE.pve2.online;
+        var NB = FN_ONLINE_COUNT();
+        var ON_CEPH = FN_ON_CEPH();
+        var ALL_P1 = STATE.guests.every(function (g) { return g.node === "pve1"; });
+        var ALL_P2 = STATE.guests.every(function (g) { return g.node === "pve2"; });
+        var ALL_HOME = STATE.guests.every(function (g) { return g.node === g.home; });
+        var ECARTS = [];
+
+        if (M === "eco_plus") {
+          if (P2) ECARTS.push("Le serveur PVE2 est allume alors que le mode ECO+ impose PVE2 eteint");
+          if (P1 && !ALL_P1) ECARTS.push("Des CT/VM sont encore sur PVE2 au lieu d'etre consolides sur PVE1");
+          if (P1 && STATE.repl_enabled) ECARTS.push("La replication ZFS (pvesr) est active alors qu'elle doit etre suspendue");
+          if (P1 && STATE.ha_armed) ECARTS.push("La Haute Disponibilite (HA) est armee en mode ECO+");
+        } else if (M === "eco") {
+          if (P1 !== P2) ECARTS.push("En mode ECO, PVE1 et PVE2 doivent etre allumes ensemble ou eteints ensemble");
+          if (NB > 0 && !ALL_HOME) ECARTS.push("Des CT/VM ne sont pas sur leur serveur nominal (tag home-pveX)");
+          if (NB > 0 && STATE.ha_armed) ECARTS.push("La Haute Disponibilite (HA) est armee en mode ECO");
+        } else if (M === "pve1") {
+          if (!P1) ECARTS.push("Le serveur PVE1 est eteint alors qu'il doit rester allume 24/7");
+          if (P2) ECARTS.push("Le serveur PVE2 est allume alors qu'il doit etre eteint en mode PVE1");
+          if (P1 && !ALL_P1) ECARTS.push("Des CT/VM ne sont pas consolides sur PVE1");
+          if (P1 && STATE.repl_enabled) ECARTS.push("La replication ZFS est active alors que PVE2 est eteint");
+          if (P1 && STATE.ha_armed) ECARTS.push("La Haute Disponibilite (HA) est armee en mode PVE1");
+        } else if (M === "pve2") {
+          if (!P2) ECARTS.push("Le serveur PVE2 est eteint alors qu'il doit rester allume 24/7");
+          if (P1) ECARTS.push("Le serveur PVE1 est allume alors qu'il doit etre eteint en mode PVE2");
+          if (P2 && !ALL_P2) ECARTS.push("Des CT/VM ne sont pas consolides sur PVE2");
+          if (P2 && STATE.repl_enabled) ECARTS.push("La replication ZFS est active alors que PVE1 est eteint");
+          if (P2 && STATE.ha_armed) ECARTS.push("La Haute Disponibilite (HA) est armee en mode PVE2");
+        } else if (M === "replication") {
+          if (!P1 || !P2) ECARTS.push("PVE1 et PVE2 doivent etre tous les deux allumes en mode Replication");
+          if (NB === 2 && !ALL_HOME) ECARTS.push("Des CT/VM ne sont pas sur leur serveur nominal (tag home-pveX)");
+          if (NB === 2 && !STATE.repl_enabled) ECARTS.push("Des jobs de replication ZFS sont suspendus");
+          if (NB === 2 && STATE.ha_armed) ECARTS.push("La Haute Disponibilite (HA) est armee alors que le mode est sans HA");
+        } else if (M === "ha") {
+          if (!P1 || !P2) ECARTS.push("PVE1 et PVE2 doivent etre tous les deux allumes en mode HA");
+          if (NB === 2 && !ALL_HOME) ECARTS.push("Des CT/VM ne sont pas sur leur serveur nominal (tag home-pveX)");
+          if (NB === 2 && !STATE.repl_enabled) ECARTS.push("Des jobs de replication ZFS sont suspendus en mode HA");
+          if (NB === 2 && !STATE.ha_armed) ECARTS.push("Les ressources HA sont desarmees (etat ignored/stopped)");
+        } else if (M === "ceph") {
+          if (!P1 || !P2) ECARTS.push("PVE1 et PVE2 doivent etre tous les deux allumes en mode CEPH");
+          if (NB === 2 && !STATE.ceph.running) ECARTS.push("Les services Ceph (MON/MGR/OSD) sont arretes en mode CEPH");
+          if (NB === 2 && !ALL_HOME) ECARTS.push("Des CT/VM ne sont pas sur leur serveur nominal (tag home-pveX)");
+          if (NB === 2 && !STATE.ha_armed) ECARTS.push("Les ressources HA sont desarmees en mode CEPH");
+        }
+
+        if (M !== "ceph" && STATE.ceph.enabled) {
+          if (STATE.ceph.running) ECARTS.push("Les services Ceph tournent encore alors que le mode actif est hors-CEPH");
+          if (ON_CEPH.length > 0) ECARTS.push("Des CT/VM ont encore des disques sur Ceph en mode hors-CEPH (VMID: " + ON_CEPH.map(function (g) { return g.vmid; }).join(", ") + ")");
+        }
+
+        if (["pve1", "pve2", "replication", "ha", "ceph"].indexOf(M) !== -1 && NB > 0) {
+          STATE.guests.forEach(function (g) {
+            if (g.onboot === 1 && g.status !== "running") {
+              ECARTS.push("CT/VM " + g.vmid + " (" + g.name + ") est eteint (onboot=1)");
+            }
+          });
+        }
+
+        return { compliant: ECARTS.length === 0, reasons: ECARTS };
+      }
+
+      function FN_RENDER_LOG() {
+        var SIMPLE = document.getElementById("opt-log-simple").checked;
+        var OUT = document.getElementById("ansible-log-output");
+        var LINES = RAW_LOG_LINES;
+        if (SIMPLE) {
+          LINES = RAW_LOG_LINES.filter(function (l) {
+            return /^(===|Commande :|====|----| Transition vers| Mode actif| Etat noeuds|-> Étape :|\[STORAGE\]|\[REPL\]|\[SKIP\]|\[ERROR\]|fatal:|Echec|INFO:|QDevice|Noeud |Quorum |Watchdogs |Replication |Stockage Ceph|CT )/.test(l);
+          });
+        }
+        OUT.textContent = LINES.join("\n");
+        if (document.getElementById("opt-log-autoscroll").checked) {
+          OUT.scrollTop = OUT.scrollHeight;
+        }
+      }
+
+      function FN_LOG_PUSH(LINE) {
+        RAW_LOG_LINES.push(LINE);
+        FN_RENDER_LOG();
+      }
+
+      function FN_RENDER() {
+        var M = STATE.active_mode;
+        var SUM = MODE_SUMMARIES[M];
+        var CONF = FN_CALC_COMPLIANCE();
+        var NB = FN_ONLINE_COUNT();
+        var ON_CEPH = FN_ON_CEPH();
+
+        document.getElementById("last-audit-time").textContent = "Dernier relevé : " + STATE.last_audit;
+
+        // Section 1 : Applications Web
+        var WTB = document.getElementById("web-guests-tbody");
+        WTB.innerHTML = "";
+        STATE.guests.filter(function (g) { return g.web; }).forEach(function (g) {
+          var HOST_UP = STATE[g.node].online;
+          var RUN = HOST_UP && g.status === "running";
+          var TR = document.createElement("tr");
+          TR.innerHTML =
+            '<td><strong>CT ' + g.vmid + ' — ' + g.display + '</strong><br><span style="color:#475569;font-size:11px">' + g.desc + '</span></td>' +
+            '<td><strong>' + g.node + '</strong> (' + g.ip + ')</td>' +
+            '<td><span class="status-pill ' + (RUN ? 'pill-ok">EN LIGNE (:443)' : 'pill-neutral">HORS LIGNE (:443)') + '</span></td>' +
+            '<td><strong>' + (RUN ? g.net_kbps : 0) + ' KB/s</strong></td>' +
+            '<td>' + (RUN
+              ? 'Activite Web Nginx recente (&lt; 300s) | Action controleur recente (36s &lt; 900s)'
+              : (HOST_UP ? 'CT arrete (pret a demarrer)' : 'Serveur ' + g.node + ' eteint (reveil WoL auto)')) + '</td>' +
+            '<td class="col-action"></td>';
+
+          var BTN = document.createElement("button");
+          BTN.type = "button";
+          BTN.disabled = JOB_RUNNING;
+          if (RUN) {
+            BTN.className = "btn btn-success";
+            BTN.textContent = "Ouvrir " + g.display;
+            BTN.onclick = function () {
+              alert("Simulation : en production, ce bouton ouvre https://yunohost.exemple.local (vérifié passivement via ss -tlnH sur :443).");
+            };
+          } else {
+            BTN.className = "btn btn-action";
+            BTN.textContent = HOST_UP ? "Démarrer " + g.display : "Réveiller & Démarrer";
+            BTN.onclick = function () { FN_ACTION_WAKE_GUEST(g.vmid); };
+          }
+          TR.querySelector(".col-action").appendChild(BTN);
+          WTB.appendChild(TR);
+        });
+
+        // Section 2 : Conformité & Mode actif
+        var CBADGE = document.getElementById("compliance-badge");
+        var CALERT = document.getElementById("compliance-alert-box");
+        var CLIST = document.getElementById("compliance-reasons-list");
+        document.getElementById("active-mode-badge").textContent = "MODE ACTIF : " + M.toUpperCase();
+
+        if (CONF.compliant) {
+          CBADGE.className = "status-pill pill-ok";
+          CBADGE.textContent = "ETAT CONFORME AU MODE";
+          CALERT.classList.add("hidden");
+        } else {
+          CBADGE.className = "status-pill pill-danger";
+          CBADGE.textContent = "NON CONFORME (" + CONF.reasons.length + ")";
+          CALERT.classList.remove("hidden");
+          CLIST.innerHTML = "";
+          CONF.reasons.forEach(function (r) {
+            var LI = document.createElement("li");
+            LI.textContent = r;
+            CLIST.appendChild(LI);
+          });
+        }
+
+        document.getElementById("sum-nodes").textContent = SUM.nodes;
+        document.getElementById("sum-guests").textContent = SUM.guests;
+        document.getElementById("sum-repl").textContent = SUM.repl;
+        document.getElementById("sum-ha").textContent = SUM.ha;
+        document.getElementById("sum-idle").textContent = SUM.idle;
+
+        document.getElementById("st-quorum-full").textContent = NB === 0
+          ? "Cluster en veille (0/2 noeud en ligne)"
+          : "Quorum OK | /etc/pve: RW | Votes: " + (NB + 1) + "/2";
+        document.getElementById("st-qdevice").textContent = "En ligne (Votes: 1)";
+        document.getElementById("blk-ha").textContent = STATE.ha_armed
+          ? "LRM pve2 arme (pve2 (active, watchdog active, " + FN_PVE_DATE() + "))"
+          : "Aucun (Watchdogs LRM en standby)";
+        document.getElementById("blk-guests").textContent = "Aucun";
+        document.getElementById("st-ceph").textContent = STATE.ceph.running
+          ? STATE.ceph.health + " | OSD: " + STATE.ceph.up_osds + "/" + STATE.ceph.num_osds + " | Invités sur Ceph: " + ON_CEPH.length
+          : "Arrêté (Veille HDD: " + STATE.pve1.hdd_state + ") | Invités sur Ceph: " + ON_CEPH.length;
+
+        document.querySelectorAll(".btn-mode").forEach(function (btn) {
+          btn.classList.toggle("active-mode", btn.getAttribute("data-mode") === M);
+          btn.disabled = JOB_RUNNING;
+        });
+
+        // Section 3 : Serveurs physiques
+        ["pve1", "pve2"].forEach(function (N) {
+          var S = STATE[N];
+          var B = document.getElementById("badge-" + N);
+          B.className = "status-pill " + (S.online ? "pill-ok" : "pill-neutral");
+          B.textContent = S.online ? "ALLUMÉ" : "ÉTEINT";
+
+          document.getElementById("info-" + N).textContent = S.online
+            ? S.ip + " (SSH: true | API: true)"
+            : S.ip + " (SSH: false | API: false)";
+
+          document.getElementById("lrm-" + N).textContent = !S.online
+            ? "Hors ligne"
+            : (STATE.ha_armed && N === "pve2"
+              ? N + " (active, watchdog active, " + FN_PVE_DATE() + ")"
+              : N + " (idle, watchdog standby, " + FN_PVE_DATE() + ")");
+
+          var ACTIFS = STATE.guests.filter(function (g) { return g.node === N && g.status === "running" && S.online; }).length;
+          document.getElementById("vm-up-" + N).textContent = S.online
+            ? ACTIFS + " actif(s) | Uptime: " + S.uptime + " | HDD Ceph: " + S.hdd_state
+            : "0 actif(s) | Hors tension (WoL prêt)";
+
+          document.getElementById("blk-idle-" + N).textContent = S.online
+            ? S.idle_reason
+            : "Serveur déjà éteint";
+        });
+
+        // Section 4 : Réplications & Backups
+        var RTB = document.getElementById("repl-tbody");
+        var G100 = STATE.guests[0];
+        var OTHER100 = G100.node === "pve1" ? "pve2" : "pve1";
+        RTB.innerHTML =
+          '<tr>' +
+            '<td><strong>100-0</strong> (CT/VM 100)</td>' +
+            '<td>' + G100.node + ' &rarr; ' + OTHER100 + '</td>' +
+            '<td><code>*/2:00</code></td>' +
+            '<td>' + STATE.repl_last_sync + '</td>' +
+            '<td>' + STATE.repl_duration + '</td>' +
+            '<td><span class="status-pill ' + (STATE.repl_enabled ? 'pill-ok">ACTIF (OK)' : 'pill-neutral">SUSPENDU') + '</span></td>' +
+          '</tr>';
+
+        var BTB = document.getElementById("backups-tbody");
+        if (STATE.backups.length === 0) {
+          BTB.innerHTML = '<tr><td colspan="6" class="muted-cell">Aucun historique vzdump</td></tr>';
+        } else {
+          BTB.innerHTML = "";
+          STATE.backups.forEach(function (b) {
+            var TR = document.createElement("tr");
+            TR.innerHTML =
+              '<td>' + b.date + '</td>' +
+              '<td><strong>' + b.vmid + '</strong></td>' +
+              '<td>' + b.node + '</td>' +
+              '<td>' + b.origin + '</td>' +
+              '<td>' + b.duration + '</td>' +
+              '<td><span class="status-pill pill-ok">' + b.status + '</span></td>';
+            BTB.appendChild(TR);
+          });
+        }
+
+        // Section 5 : Inventaire CT / VM
+        var GTB = document.getElementById("guests-tbody");
+        GTB.innerHTML = "";
+        STATE.guests.forEach(function (g) {
+          var RUN = STATE[g.node].online && g.status === "running";
+          var HOME_OK = (g.node === g.home);
+          var STORAGE_TAG = g.storage === "ceph-rbd"
+            ? ' <span class="status-pill pill-info">ceph-rbd</span>'
+            : '';
+          var TR = document.createElement("tr");
+          TR.innerHTML =
+            '<td><strong>' + g.vmid + '</strong></td>' +
+            '<td>' + g.name + STORAGE_TAG + '</td>' +
+            '<td>' + g.type + '</td>' +
+            '<td><span class="status-pill ' + (RUN ? 'pill-ok">running' : 'pill-neutral">stopped') + '</span></td>' +
+            '<td><strong>' + g.node + '</strong></td>' +
+            '<td><span class="status-pill ' + (HOME_OK ? 'pill-ok' : 'pill-warn') + '">' + g.home + '</span></td>' +
+            '<td>' + (g.onboot === 1 ? 'Oui (onboot=1)' : 'Non (onboot=0)') + '</td>' +
+            '<td>Défaut</td>' +
+            '<td>' + g.lock + '</td>';
+          GTB.appendChild(TR);
+        });
+
+        // Désactivation globale des boutons pendant un job
+        [
+          "btn-probe", "btn-unlock", "btn-restore-mode", "btn-wake-all",
+          "btn-wake-pve1", "btn-off-pve1", "btn-wake-pve2", "btn-off-pve2",
+          "btn-daily-maint", "btn-demo-idle", "btn-demo-reset"
+        ].forEach(function (id) {
+          document.getElementById(id).disabled = JOB_RUNNING;
+        });
+      }
+
+      function FN_RUN_JOB(LABEL, CMD, STEPS, ON_DONE, EXIT_CODE, SHOW_WEB_LINK) {
+        if (JOB_RUNNING) return;
+        JOB_RUNNING = true;
+        JOB_START_MS = Date.now();
+        var RC = typeof EXIT_CODE === "number" ? EXIT_CODE : 0;
+
+        RAW_LOG_LINES = [
+          "=== [" + FN_LOG_DATE() + "] DEMARRAGE : " + LABEL + " ===",
+          "Commande : " + CMD
+        ];
+        FN_RENDER_LOG();
+
+        var BAN = document.getElementById("job-banner");
+        BAN.classList.remove("hidden");
+        document.getElementById("job-label").textContent = LABEL;
+        document.getElementById("job-elapsed").textContent = "(0s)";
+        document.getElementById("pending-web-open").classList.add("hidden");
+
+        var LBADGE = document.getElementById("log-status-badge");
+        LBADGE.className = "status-pill pill-info";
+        LBADGE.textContent = "EN COURS...";
+
+        JOB_TIMER = setInterval(function () {
+          var S = Math.floor((Date.now() - JOB_START_MS) / 1000);
+          document.getElementById("job-elapsed").textContent = "(" + S + "s)";
+        }, 250);
+
+        FN_RENDER();
+
+        var IDX = 0;
+        function STEP_NEXT() {
+          if (IDX < STEPS.length) {
+            var IT = STEPS[IDX++];
+            if (typeof IT === "string") {
+              FN_LOG_PUSH(IT);
+              setTimeout(STEP_NEXT, 110);
+            } else {
+              if (IT.lines) {
+                IT.lines.forEach(FN_LOG_PUSH);
+              } else if (IT.line) {
+                FN_LOG_PUSH(IT.line);
+              }
+              if (IT.fn) {
+                IT.fn();
+                FN_RENDER();
+              }
+              setTimeout(STEP_NEXT, IT.delay || 260);
+            }
+          } else {
+            clearInterval(JOB_TIMER);
+            if (ON_DONE) ON_DONE();
+            STATE.last_audit = FN_ISO_NOW();
+            FN_LOG_PUSH("=== FIN DE L'ACTION (Code retour : " + RC + ") ===");
+            JOB_RUNNING = false;
+            if (RC === 0) {
+              LBADGE.className = "status-pill pill-ok";
+              LBADGE.textContent = "SUCCÈS (Code 0)";
+            } else {
+              LBADGE.className = "status-pill pill-danger";
+              LBADGE.textContent = "ÉCHEC (Code " + RC + ")";
+            }
+            if (SHOW_WEB_LINK) {
+              document.getElementById("job-label").textContent = LABEL + " — Terminé";
+              document.getElementById("pending-web-open").classList.remove("hidden");
+            } else {
+              BAN.classList.add("hidden");
+            }
+            FN_RENDER();
+          }
+        }
+        setTimeout(STEP_NEXT, 150);
+      }
+
+      function FN_ACTION_SWITCH_MODE(TARGET) {
+        var KEEP = document.getElementById("opt-keep-running").checked;
+        var ALLOW_Q = document.getElementById("opt-allow-quorum").checked;
+        var FORCE = document.getElementById("opt-force-mode").checked;
+
+        var CMD = "/home/ansible/pve-controller/scripts/switch_mode.bash " + TARGET +
+          (KEEP ? " --keep-running" : "") +
+          (FORCE ? " --force" : (ALLOW_Q ? " --allow-quorum-loss" : ""));
+
+        var STEPS = [
+          "============================================================",
+          " Transition vers : " + TARGET + " (force=" + FORCE + ")",
+          "============================================================",
+          "PLAY [Bascule de mode Proxmox VE] **************************",
+          "-> Étape : Execution de la sequence complete de bascule de mode",
+          "-> Étape : Verification du parametre target_mode",
+          "ok: [localhost]",
+          "-> Étape : Phase 0a - Enregistrement du timestamp d'action et reset compteurs Idle",
+          "-> Étape : Phase 0b - Audit initial et auto-deblocage eventuel du Quorum",
+          "ok: [localhost]",
+          "-> Étape : Phase 1c - Determination du besoin d'allumer les 2 noeuds (y compris sortie Ceph)"
+        ];
+
+        var LEAVING_CEPH = (TARGET !== "ceph") && (STATE.ceph.running || FN_ON_CEPH().length > 0);
+        var NEED_BOTH = (["eco", "replication", "ha", "ceph"].indexOf(TARGET) !== -1) ||
+          LEAVING_CEPH ||
+          ((TARGET === "eco_plus" || TARGET === "pve1") && STATE.guests.some(function (g) { return g.node === "pve2"; })) ||
+          (TARGET === "pve2" && STATE.guests.some(function (g) { return g.node === "pve1"; }));
+
+        if (NEED_BOTH && FN_ONLINE_COUNT() < 2) {
+          STEPS.push({
+            lines: [
+              "-> Étape : Phase 1d - Reveil des 2 noeuds si requis par migration, bi-noeuds ou Ceph",
+              "changed: [localhost] => (Wake-on-LAN pve1/pve2 OK, Quorum 3/3)"
+            ],
+            delay: 420,
+            fn: function () { STATE.pve1.online = true; STATE.pve2.online = true; }
+          });
+        } else if ((TARGET === "eco_plus" || TARGET === "pve1") && !STATE.pve1.online) {
+          STEPS.push({
+            lines: [
+              "-> Étape : Phase 1e - Reveil du noeud unique si deja consolide mais eteint",
+              "changed: [localhost] => (Wake-on-LAN pve1 OK)"
+            ],
+            delay: 380,
+            fn: function () { STATE.pve1.online = true; }
+          });
+        } else if (TARGET === "pve2" && !STATE.pve2.online) {
+          STEPS.push({
+            lines: [
+              "-> Étape : Phase 1e - Reveil du noeud unique si deja consolide mais eteint",
+              "changed: [localhost] => (Wake-on-LAN pve2 OK)"
+            ],
+            delay: 380,
+            fn: function () { STATE.pve2.online = true; }
+          });
+        }
+
+        if (STATE.ha_armed) {
+          STEPS.push({
+            lines: [
+              "-> Étape : Phase 2 - Desarmement HA avant mouvements de disques ou de noeuds",
+              "-> Étape : HA (Disable 1) - Passage des ressources HA configurees en state=ignored",
+              "-> Étape : HA (Disable 6) - Attente du retour en watchdog standby sur les LRM",
+              "changed: [localhost]"
+            ],
+            delay: 360,
+            fn: function () {
+              STATE.ha_armed = false;
+              STATE.pve2.idle_reason = "Action recente il y a 12s (< 900s)";
+            }
+          });
+        }
+
+        if (LEAVING_CEPH) {
+          if (FN_ON_CEPH().length > 0) {
+            STEPS.push({
+              lines: [
+                "-> Étape : Phase 2c (Sortie Ceph) - Rapatriement des disques Ceph RBD vers ZFS local",
+                "[STORAGE] LXC 103 : rootfs (ceph-rbd -> zfs-ssd-fast)",
+                "changed: [localhost -> pve2]"
+              ],
+              delay: 480,
+              fn: function () {
+                STATE.guests.forEach(function (g) {
+                  if (g.storage === "ceph-rbd") g.storage = "zfs-ssd-fast";
+                });
+              }
+            });
+          }
+          STEPS.push({
+            lines: [
+              "-> Étape : Phase 2d (Sortie Ceph) - Barriere absolue (0 invite sur Ceph) -> OK",
+              "-> Étape : Phase 2d (Sortie Ceph) - Arret propre de Ceph (pvesm disable + noout + OSD/MGR/MON + hdparm -y)",
+              "changed: [localhost]"
+            ],
+            delay: 440,
+            fn: function () {
+              STATE.ceph.running = false;
+              STATE.pve1.hdd_state = "standby";
+              STATE.pve2.hdd_state = "standby";
+            }
+          });
+        }
+
+        if (TARGET === "ceph") {
+          STEPS.push({
+            lines: [
+              "-> Étape : Phase 2e (Entree Ceph) - Demarrage propre de Ceph (MON -> MGR -> OSD)",
+              "-> Étape : Ceph Start - Retrait noout, pvesm enable, attente HEALTH_OK (2/2 OSD up)",
+              "changed: [localhost]"
+            ],
+            delay: 480,
+            fn: function () {
+              STATE.ceph.running = true;
+              STATE.pve1.hdd_state = "active/idle";
+              STATE.pve2.hdd_state = "active/idle";
+            }
+          });
+        }
+
+        if (TARGET === "eco_plus" || TARGET === "pve1") {
+          STEPS.push({
+            lines: [
+              "-> Étape : Phase 3b - Placement et migration des VM/CT (consolidate_pve1)",
+              "changed: [localhost] => (CT 102, CT 103 migres sur pve1)"
+            ],
+            delay: 380,
+            fn: function () {
+              STATE.guests.forEach(function (g) { g.node = "pve1"; });
+            }
+          });
+        } else if (TARGET === "pve2") {
+          STEPS.push({
+            lines: [
+              "-> Étape : Phase 3b - Placement et migration des VM/CT (consolidate_pve2)",
+              "changed: [localhost] => (CT 100 migre sur pve2)"
+            ],
+            delay: 380,
+            fn: function () {
+              STATE.guests.forEach(function (g) { g.node = "pve2"; });
+            }
+          });
+        } else {
+          STEPS.push({
+            lines: [
+              "-> Étape : Phase 3b - Placement et migration des VM/CT (distribute_nominal)",
+              "changed: [localhost] => (CT 100 -> pve1, CT 102 & 103 -> pve2)"
+            ],
+            delay: 360,
+            fn: function () {
+              STATE.guests.forEach(function (g) { g.node = g.home; });
+            }
+          });
+        }
+
+        if (TARGET === "ceph") {
+          STEPS.push({
+            lines: [
+              "-> Étape : Phase 3c (Entree Ceph) - Migration rootfs des invites HA vers Ceph RBD",
+              "[STORAGE] LXC 103 : rootfs (zfs-ssd-fast -> ceph-rbd, replicate=0)",
+              "[SKIP] LXC 100 (hors-HA) conserve sur ZFS avec replication pvesr intacte",
+              "changed: [localhost -> pve2]"
+            ],
+            delay: 460,
+            fn: function () {
+              STATE.guests.forEach(function (g) {
+                if (g.ha) g.storage = "ceph-rbd";
+              });
+            }
+          });
+        }
+
+        STEPS.push({
+          lines: [
+            "-> Étape : Phase 4a - Demarrage des invites onboot=1 sur leur noeud cible",
+            "ok: [localhost]"
+          ],
+          delay: 220,
+          fn: function () {
+            STATE.guests.forEach(function (g) {
+              if (g.onboot === 1) g.status = "running";
+              else if (!KEEP) g.status = "stopped";
+            });
+          }
+        });
+
+        var WANT_REPL = (["eco", "replication", "ha", "ceph"].indexOf(TARGET) !== -1);
+        STEPS.push({
+          lines: [
+            "-> Étape : Phase 4b - Configuration de la replication ZFS (pvesr: " + (WANT_REPL ? "enable" : "disable") + ")",
+            "changed: [localhost]"
+          ],
+          delay: 240,
+          fn: function () { STATE.repl_enabled = WANT_REPL; }
+        });
+
+        if (TARGET === "ha" || TARGET === "ceph") {
+          STEPS.push({
+            lines: [
+              "-> Étape : Phase 4c - Activation de la Haute Disponibilite pour le mode " + TARGET.toUpperCase(),
+              "changed: [localhost] => (LRM pve2 watchdog active)"
+            ],
+            delay: 280,
+            fn: function () {
+              STATE.ha_armed = true;
+              STATE.pve2.idle_reason = "Action recente il y a 5s (< 900s) | Watchdog HA actif";
+            }
+          });
+        }
+
+        if (TARGET === "eco_plus" || TARGET === "pve1") {
+          if (STATE.pve2.online) {
+            STEPS.push({
+              lines: [
+                "-> Étape : Phase 5a - Extinction securisee de pve2",
+                "ok: [localhost] => (Barrieres Quorum, HA, Ceph validees)",
+                "changed: [localhost -> pve2] => (shutdown -h now)"
+              ],
+              delay: 420,
+              fn: function () { STATE.pve2.online = false; }
+            });
+          }
+        } else if (TARGET === "pve2") {
+          if (STATE.pve1.online) {
+            STEPS.push({
+              lines: [
+                "-> Étape : Phase 5b - Extinction securisee de pve1",
+                "ok: [localhost] => (Barrieres Quorum, HA, Ceph validees)",
+                "changed: [localhost -> pve1] => (shutdown -h now)"
+              ],
+              delay: 420,
+              fn: function () { STATE.pve1.online = false; }
+            });
+          }
+        }
+
+        STEPS.push(
+          "-> Étape : Phase 6 - Audit final post-transition des sondes",
+          "-> Étape : Verification stricte de conformite finale du mode " + TARGET,
+          "ok: [localhost]",
+          "-> Étape : Enregistrement du mode actif dans state/current_mode.json",
+          "PLAY RECAP : localhost ok=52 changed=9 unreachable=0 failed=0",
+          "============================================================",
+          " Mode actif : " + TARGET + " (Auto-off Idle: " + (TARGET === "eco_plus" || TARGET === "eco") + ")",
+          " Etat noeuds: pve1=" + (TARGET !== "pve2") + " | pve2=" + (TARGET !== "eco_plus" && TARGET !== "pve1"),
+          "============================================================"
+        );
+
+        FN_RUN_JOB("Application du mode " + TARGET.toUpperCase(), CMD, STEPS, function () {
+          STATE.active_mode = TARGET;
+        }, 0, false);
+      }
+
+      function FN_ACTION_PROBE() {
+        var PB = document.getElementById("probe-live-badge");
+        PB.classList.remove("hidden");
+        PB.textContent = "Verification en cours (1s)";
+
+        var NB = FN_ONLINE_COUNT();
+        var ON_CEPH = FN_ON_CEPH();
+        var STEPS = [
+          "============================================================",
+          "                ETAT DU CLUSTER PROXMOX VE",
+          "============================================================",
+          "QDevice (port 5403)      : true (Votes QDevice: 1)",
+          "Noeud pve1 en ligne      : " + STATE.pve1.online,
+          "Noeud pve2 en ligne      : " + STATE.pve2.online,
+          "Quorum actif             : " + (NB > 0) + " (Votes: " + (NB > 0 ? NB + 1 : 0) + " / Min: 2)",
+          "Watchdogs desarmes (Safe): " + (!STATE.ha_armed),
+          "Replication ZFS saine    : true (Actifs: " + (STATE.repl_enabled ? "1" : "0") + " / 1)",
+          "Stockage Ceph (RBD)      : " + (STATE.ceph.running ? "HEALTH_OK (OSD: 2/2 | Invites: " + ON_CEPH.length + ")" : "STOPPED (OSD: 0/0 | Invites: " + ON_CEPH.length + ")"),
+          "CT 100 (YunoHost) [" + STATE.guests[0].status + " sur " + STATE.guests[0].node + "] Web443=" + (STATE.guests[0].status === "running" && STATE[STATE.guests[0].node].online) + " | Net=" + STATE.guests[0].net_kbps + "KB/s",
+          "============================================================"
+        ];
+
+        FN_RUN_JOB(
+          "Rafraichissement de la sonde",
+          "/home/ansible/pve-controller/scripts/probe_cluster.bash",
+          STEPS,
+          function () { PB.classList.add("hidden"); },
+          0,
+          false
+        );
+      }
+
+      function FN_ACTION_WAKE(TARGET) {
+        var STEPS = [
+          "-> Étape : Envoi Wake-on-LAN vers " + TARGET,
+          {
+            lines: [
+              "-> Étape : Attente joignabilite SSH (22) et API Proxmox (8006)",
+              "changed: [localhost] => (" + TARGET + " en ligne)"
+            ],
+            delay: 420,
+            fn: function () {
+              if (TARGET === "all" || TARGET === "pve1") STATE.pve1.online = true;
+              if (TARGET === "all" || TARGET === "pve2") STATE.pve2.online = true;
+            }
+          }
+        ];
+        FN_RUN_JOB("Reveil WoL de " + TARGET, "/home/ansible/pve-controller/scripts/wake_node.bash " + TARGET, STEPS, null, 0, false);
+      }
+
+      function FN_ACTION_SHUTDOWN(NODE) {
+        var FORCE = document.getElementById("opt-force-mode").checked;
+        var STOP_G = document.getElementById("opt-stop-guests").checked;
+        var CMD = "/home/ansible/pve-controller/scripts/shutdown_node.bash " + NODE +
+          (STOP_G ? " --stop-guests" : "") + (FORCE ? " --allow-quorum-loss" : "");
+
+        if (!STATE[NODE].online) {
+          FN_RUN_JOB("Extinction de " + NODE, CMD, ["-> Étape : " + NODE + " est deja eteint."], null, 0, false);
+          return;
+        }
+
+        if (!FORCE && STATE.ha_armed) {
+          FN_RUN_JOB("Extinction de " + NODE, CMD, [
+            "-> Étape : Shutdown - Barriere 2 (Protection HA et Watchdogs)",
+            "[ERROR]: Task failed: Extinction refusee : Watchdogs HA armes (LRM pve2 active).",
+            "fatal: [localhost]: FAILED! => {\"msg\": \"Desarmez la HA avant d'eteindre un noeud.\"}",
+            "Echec de l'extinction de " + NODE
+          ], null, 70, false);
+          return;
+        }
+
+        if (!FORCE && STATE.ceph.running) {
+          FN_RUN_JOB("Extinction de " + NODE, CMD, [
+            "-> Étape : Shutdown - Barriere 2b (Protection Ceph actif)",
+            "[ERROR]: Task failed: Extinction refusee : Ceph tourne encore sur pve1, pve2.",
+            "fatal: [localhost]: FAILED! => {\"msg\": \"Quittez d'abord le mode CEPH pour rapatrier les disques et arreter Ceph proprement.\"}",
+            "Echec de l'extinction de " + NODE
+          ], null, 70, false);
+          return;
+        }
+
+        FN_RUN_JOB("Extinction de " + NODE, CMD, [
+          "-> Étape : Shutdown - Verification des barrieres (Quorum, HA, Ceph)",
+          "-> Étape : Shutdown - Arret propre des CT/VM sur " + NODE,
+          {
+            lines: [
+              "-> Étape : Shutdown - Envoi shutdown -h now sur " + NODE,
+              "changed: [localhost -> " + NODE + "]"
+            ],
+            delay: 420,
+            fn: function () {
+              STATE[NODE].online = false;
+              STATE.guests.forEach(function (g) {
+                if (g.node === NODE) g.status = "stopped";
+              });
+            }
+          }
+        ], null, 0, false);
+      }
+
+      function FN_ACTION_WAKE_GUEST(VMID) {
+        var G = STATE.guests.find(function (x) { return x.vmid === VMID; });
+        if (!G) return;
+        var STEPS = [
+          "-> Étape : Recherche du serveur porteur pour CT " + VMID + " (" + G.display + ") -> " + G.node
+        ];
+        if (!STATE[G.node].online) {
+          STEPS.push({
+            lines: [
+              "-> Étape : Reveil Wake-on-LAN du serveur " + G.node,
+              "changed: [localhost] => (" + G.node + " en ligne, Quorum OK)"
+            ],
+            delay: 460,
+            fn: function () { STATE[G.node].online = true; }
+          });
+        }
+        STEPS.push({
+          lines: [
+            "-> Étape : Demarrage de pct start " + VMID + " et attente port :443 (ss -tlnH)",
+            "changed: [localhost -> " + G.node + "] => (Web443=true)"
+          ],
+          delay: 360,
+          fn: function () {
+            G.status = "running";
+            G.net_kbps = 8;
+          }
+        });
+        FN_RUN_JOB(
+          "Demarrage intelligent du CT/VM " + VMID,
+          "/home/ansible/pve-controller/scripts/wake_and_start_guest.bash " + VMID,
+          STEPS,
+          null,
+          0,
+          true
+        );
+      }
+
+      function FN_ACTION_MAINTENANCE() {
+        FN_RUN_JOB(
+          "Maintenance complete (Replication ZFS + Backups vzdump)",
+          "/home/ansible/pve-controller/scripts/daily_maintenance.bash",
+          [
+            "-> Étape : Maintenance - Audit initial et reveil si necessaire",
+            "-> Étape : Maintenance - Execution pvesr run (synchronisation ZFS 100-0)",
+            {
+              lines: [
+                "-> Étape : Maintenance - Sauvegarde vzdump CT 100 vers local-backups-pve2 (zstd)",
+                "INFO: Backup CT 100 termine avec succes en 14s"
+              ],
+              delay: 450,
+              fn: function () {
+                STATE.repl_last_sync = FN_SHORT_DATE() + " (il y a 0m 4s)";
+                STATE.repl_duration = "6s";
+                STATE.backups.unshift({
+                  date: FN_SHORT_DATE(),
+                  vmid: 100,
+                  node: STATE.guests[0].node,
+                  origin: "daily_maintenance",
+                  duration: "14s",
+                  status: "OK"
+                });
+                if (STATE.backups.length > 5) STATE.backups.pop();
+              }
+            },
+            "-> Étape : Maintenance - Audit final des 9 sondes"
+          ],
+          null,
+          0,
+          false
+        );
+      }
+
+      function FN_DEMO_IDLE_OFF() {
+        FN_RUN_JOB(
+          "Simulation eco_idle_watcher (Extinction automatique ECO+)",
+          "/home/ansible/pve-controller/scripts/eco_idle_watcher.bash",
+          [
+            "-> Étape : Verification du mode actif (eco_plus, auto_shutdown_idle_enabled=true)",
+            "-> Étape : Sonde 7 (CT 100 YunoHost) -> SSH=0, Nginx > 300s, Net=0KB/s -> Idle=true",
+            "-> Étape : Seuil d'inactivite atteint (3/3 cycles consecutifs)",
+            {
+              lines: [
+                "-> Étape : Arret propre du CT 100 puis extinction de pve1 (cluster en veille profonde)",
+                "changed: [localhost] => (PVE1 + PVE2 eteints, cliquez sur 'Réveiller & Démarrer' dans la Section 1)"
+              ],
+              delay: 460,
+              fn: function () {
+                STATE.active_mode = "eco_plus";
+                STATE.ha_armed = false;
+                STATE.repl_enabled = false;
+                STATE.ceph.running = false;
+                STATE.pve1.online = false;
+                STATE.pve2.online = false;
+                STATE.pve1.hdd_state = "standby";
+                STATE.pve2.hdd_state = "standby";
+                STATE.guests.forEach(function (g) {
+                  g.node = "pve1";
+                  g.status = "stopped";
+                  g.storage = "zfs-ssd-fast";
+                });
+              }
+            }
+          ],
+          null,
+          0,
+          false
+        );
+      }
+
+      function FN_RESET_ANOMALIE() {
+        STATE = FN_CREER_ETAT_INITIAL_ANOMALIE();
+        RAW_LOG_LINES = [
+          "=== [" + FN_LOG_DATE() + "] AUDIT INITIAL (SCENARIO D'ANOMALIE DEMO) ===",
+          "Commande : /home/ansible/pve-controller/scripts/probe_cluster.bash",
+          "-> Étape : Audit des 9 sondes termine — Ecarts detectes par rapport au mode ECO_PLUS :",
+          "[ERROR]: pve2 est allume, Ceph tourne encore, CT 103 a son rootfs sur ceph-rbd et la HA est armee.",
+          "-> Étape : Cliquez sur 'Remettre comme le mode sélectionné le veut' (Section 2) pour corriger automatiquement.",
+          "=== FIN DE L'ACTION (Code retour : 0) ==="
+        ];
+        document.getElementById("job-banner").classList.add("hidden");
+        var LBADGE = document.getElementById("log-status-badge");
+        LBADGE.className = "status-pill pill-warn";
+        LBADGE.textContent = "ANOMALIE DÉTECTÉE";
+        FN_RENDER_LOG();
+        FN_RENDER();
+      }
+
+      // Evénements
+      document.querySelectorAll(".btn-mode").forEach(function (btn) {
+        btn.addEventListener("click", function () {
+          FN_ACTION_SWITCH_MODE(btn.getAttribute("data-mode"));
+        });
+      });
+
+      document.getElementById("btn-restore-mode").addEventListener("click", function () {
+        FN_ACTION_SWITCH_MODE(STATE.active_mode);
+      });
+
+      document.getElementById("btn-probe").addEventListener("click", FN_ACTION_PROBE);
+      document.getElementById("btn-unlock").addEventListener("click", function () {
+        FN_LOG_PUSH("-> Étape : Purge manuelle des verrous (/tmp/pve_controller_action.lock & running_job.json) -> OK");
+      });
+      document.getElementById("btn-wake-all").addEventListener("click", function () { FN_ACTION_WAKE("all"); });
+      document.getElementById("btn-wake-pve1").addEventListener("click", function () { FN_ACTION_WAKE("pve1"); });
+      document.getElementById("btn-wake-pve2").addEventListener("click", function () { FN_ACTION_WAKE("pve2"); });
+      document.getElementById("btn-off-pve1").addEventListener("click", function () { FN_ACTION_SHUTDOWN("pve1"); });
+      document.getElementById("btn-off-pve2").addEventListener("click", function () { FN_ACTION_SHUTDOWN("pve2"); });
+      document.getElementById("btn-daily-maint").addEventListener("click", FN_ACTION_MAINTENANCE);
+      document.getElementById("opt-log-simple").addEventListener("change", FN_RENDER_LOG);
+      document.getElementById("btn-demo-idle").addEventListener("click", FN_DEMO_IDLE_OFF);
+      document.getElementById("btn-demo-reset").addEventListener("click", FN_RESET_ANOMALIE);
+      document.getElementById("pending-web-link").addEventListener("click", function (e) {
+        e.preventDefault();
+        alert("Simulation : le serveur PVE1 a été réveillé et YunoHost est prêt sur :443.");
+      });
+
+      FN_RESET_ANOMALIE();
+    })();
+  </script>
+</body>
+</html>
