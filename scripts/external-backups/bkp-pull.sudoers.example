@@ -1,0 +1,17 @@
+#
+# Auteur       : Julien Bierme
+# Fichier      : bkp-pull.sudoers.example
+# Description  : Regle sudoers minimale lecture seule pour le compte bkp-pull.
+#
+################################################################################
+
+# ------------------------------------ #
+#    DEBUT      bkp-pull.sudoers       #
+# ------------------------------------ #
+
+Defaults:bkp-pull env_keep += "SSH_ORIGINAL_COMMAND"
+bkp-pull ALL=(root) NOPASSWD: /usr/local/sbin/bkp-pull-stream.bash
+
+# ---------------------------------------------------------------------------- #
+#                                    FIN                                       #
+# ---------------------------------------------------------------------------- #

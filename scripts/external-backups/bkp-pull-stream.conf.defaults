@@ -1,0 +1,27 @@
+#
+# Auteur       : Julien Bierme
+# Fichier      : bkp-pull-stream.conf.defaults
+# Description  : Modele anonymise de configuration pour bkp-pull-stream.bash.
+#
+################################################################################
+
+# ------------------------------------ #
+#    DEBUT      bkp-pull-stream.conf   #
+# ------------------------------------ #
+
+DISQUE_SYSTEME="/dev/sda"
+CHEMINS_PROJETS="/etc/nginx /etc/letsencrypt /etc/wireguard /var/www"
+EXCLUSIONS_PROJETS="*.tmp */SAUVEGARDES_1MOIS"
+EXCLUSIONS_RSYNC="/proc/* /sys/* /dev/* /run/* /tmp/* /mnt/* /media/* /lost+found /var/cache/apt/archives/* /var/tmp/*"
+NIVEAU_GZIP="1"
+EXEC_FSTRIM="false"
+BIN_RRSYNC="/usr/bin/rrsync"
+
+# A renseigner uniquement sur le controleur (mode local_push), laisser vide sur VM externe
+USER_SSH_LOCAL=""
+DEST_RSYNC_SSH=""
+DEST_RSYNC_DIR=""
+
+# ---------------------------------------------------------------------------- #
+#                                    FIN                                       #
+# ---------------------------------------------------------------------------- #

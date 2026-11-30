@@ -40,6 +40,8 @@ Le Raspberry Pi orchestre les tâches via Ansible, mais délègue le tirage des 
 
 ## Ajouter une nouvelle VM externe
 
+Les modèles prêts à copier se trouvent dans scripts/external-backups/bkp-pull-stream.bash, scripts/external-backups/bkp-pull-stream.conf.defaults et scripts/external-backups/bkp-pull.sudoers.example (et 02_ansible_bkp.sudoers.example pour le contrôleur).
+
 1. **Sur `pve1` (en `root`)** : créer le dataset enfant et enregistrer l'empreinte SSH :
    ```bash
    zfs create zfs-hdd-bulk/pbs-staging/<id_machine>

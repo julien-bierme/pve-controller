@@ -25,3 +25,5 @@ inventory/group_vars/all/external_backups.yml
 __pycache__/
 *.pyc
 *.retry
+state/external_backups_status.json
+scripts/external-backups/bkp-pull-stream.conf

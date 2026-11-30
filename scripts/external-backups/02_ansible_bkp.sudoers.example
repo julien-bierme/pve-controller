@@ -1,0 +1,16 @@
+#
+# Auteur       : Julien Bierme
+# Fichier      : 02_ansible_bkp.sudoers.example
+# Description  : Regle sudoers minimale pour les flux de backup du controleur.
+#
+################################################################################
+
+# ------------------------------------ #
+#    DEBUT      02_ansible_bkp.sudoers #
+# ------------------------------------ #
+
+ansible ALL=(root) NOPASSWD: /usr/local/sbin/bkp-pull-stream.bash projects, /usr/local/sbin/bkp-pull-stream.bash full_img, /usr/local/sbin/bkp-pull-stream.bash push_rsync
+
+# ---------------------------------------------------------------------------- #
+#                                    FIN                                       #
+# ---------------------------------------------------------------------------- #
