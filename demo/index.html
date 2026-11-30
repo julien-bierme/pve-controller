@@ -999,7 +999,7 @@
               storage: "ceph-rbd",
               lock: "Aucun"
             }
-          ]
+          ],
 	  external_backups: {
             enabled: true,
             max_age_days: 7,
@@ -1030,6 +1030,37 @@
             ]
           }
         };
+      }
+
+      function FN_PASTILLE(ID_ELEM, TEXTE, CLASSE_CSS)
+      {
+        var ELEM = document.getElementById(ID_ELEM);
+        if (ELEM)
+        {
+          ELEM.textContent = TEXTE;
+          ELEM.className = "status-pill " + CLASSE_CSS;
+        }
+      }
+
+      function FN_FORMATER_DUREE(SECONDES)
+      {
+        var SEC = parseInt(SECONDES || 0, 10);
+        if (SEC <= 0)
+        {
+          return "0s";
+        }
+        var HEURES = Math.floor(SEC / 3600);
+        var MINUTES = Math.floor((SEC % 3600) / 60);
+        var RESTE = SEC % 60;
+        if (HEURES > 0)
+        {
+          return HEURES + "h " + MINUTES + "m";
+        }
+        if (MINUTES > 0)
+        {
+          return MINUTES + "m " + RESTE + "s";
+        }
+        return RESTE + "s";
       }
 
       function FN_PASTILLE_BACKUP_EXT(ITEM)
@@ -1348,7 +1379,7 @@
           });
         }
 	
-	FN_AFFICHER_BACKUPS_EXTERNES(CLUSTER.external_backups || {});
+	FN_AFFICHER_BACKUPS_EXTERNES(STATE.external_backups || {});
 
         // Section 5 : Inventaire CT / VM
         var GTB = document.getElementById("guests-tbody");
