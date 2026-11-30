@@ -1000,8 +1000,112 @@
               lock: "Aucun"
             }
           ]
+	  external_backups: {
+            enabled: true,
+            max_age_days: 7,
+            all_healthy: true,
+            machines: [
+              {
+                id: "controller_pi",
+                name: "Controller-Pi",
+                method: "local_push",
+                last_timestamp: "2026-11-30T04:15:12+01:00",
+                total_duration_sec: 84,
+                all_ok: true,
+                full_img: { status: "OK", size_mb: 2140, age_days: 12, max_age_days: 35 },
+                zfs_sync: { status: "OK", size_mb: 4820, age_days: 0, snap_count: 14, max_age_days: 7 },
+                projects: { status: "OK", size_mb: 12, age_days: 0, max_age_days: 7 }
+              },
+              {
+                id: "vps_cloud_01",
+                name: "VPS-Cloud-01",
+                method: "remote_pull",
+                last_timestamp: "2026-11-30T04:18:40+01:00",
+                total_duration_sec: 295,
+                all_ok: true,
+                full_img: { status: "DISABLED", size_mb: 0, age_days: null, max_age_days: 35 },
+                zfs_sync: { status: "OK", size_mb: 3960, age_days: 0, snap_count: 14, max_age_days: 7 },
+                projects: { status: "OK", size_mb: 285, age_days: 0, max_age_days: 7 }
+              }
+            ]
+          }
         };
       }
+
+      function FN_PASTILLE_BACKUP_EXT(ITEM)
+      {
+        if (!ITEM || ITEM.status === "NEVER")
+        {
+          return '<span class="status-pill pill-neutral">JAMAIS</span>';
+        }
+        if (ITEM.status === "DISABLED")
+        {
+          return '<span class="status-pill pill-neutral">N/A</span>';
+        }
+        if (ITEM.status === "OK")
+        {
+          var DETAIL = (ITEM.size_mb || 0) + " Mo, " + (ITEM.age_days || 0) + "j";
+          if (ITEM.snap_count)
+          {
+            DETAIL += " | " + ITEM.snap_count + " snap(s)";
+          }
+          return '<span class="status-pill pill-ok">OK (' + DETAIL + ")</span>";
+        }
+        if (ITEM.status === "EXPIRED")
+        {
+          var LIM = ITEM.max_age_days || 7;
+          return (
+            '<span class="status-pill pill-warn">EXPIRE ('
+            + (ITEM.age_days || 0) + "j &gt; " + LIM + "j)</span>"
+          );
+        }
+        var ERR = String(ITEM.error || "").replace(/"/g, "&quot;");
+        return '<span class="status-pill pill-danger" title="' + ERR + '">ECHEC</span>';
+      }
+      
+      function FN_AFFICHER_BACKUPS_EXTERNES(EXT)
+      {
+        var TBODY = document.getElementById("ext-backups-tbody");
+        if (!TBODY)
+        {
+          return;
+        }
+        TBODY.innerHTML = "";
+      
+        if (!EXT || !Array.isArray(EXT.machines) || EXT.machines.length === 0)
+        {
+          FN_PASTILLE("ext-bkp-global-badge", "INACTIF", "pill-neutral");
+          TBODY.innerHTML = (
+            '<tr><td colspan="6" class="muted-cell">Aucune sauvegarde externe configuree</td></tr>'
+          );
+          return;
+        }
+      
+        FN_PASTILLE(
+          "ext-bkp-global-badge",
+          EXT.all_healthy ? "CONFORME" : "ANOMALIE / EXPIRE",
+          EXT.all_healthy ? "pill-ok" : "pill-danger"
+        );
+      
+        for (var I = 0; I < EXT.machines.length; I++)
+        {
+          var M = EXT.machines[I];
+          var DATE_TXT = M.last_timestamp
+            ? M.last_timestamp.replace("T", " ").slice(0, 16)
+            : "Jamais";
+          var TR = document.createElement("tr");
+          TR.innerHTML = (
+            "<td><strong>" + M.name + "</strong></td>"
+            + "<td>" + DATE_TXT + "</td>"
+            + "<td>" + FN_FORMATER_DUREE(M.total_duration_sec) + "</td>"
+            + "<td>" + FN_PASTILLE_BACKUP_EXT(M.full_img) + "</td>"
+            + "<td>" + FN_PASTILLE_BACKUP_EXT(M.zfs_sync) + "</td>"
+            + "<td>" + FN_PASTILLE_BACKUP_EXT(M.projects) + "</td>"
+          );
+          TBODY.appendChild(TR);
+        }
+      }
+
 
       function FN_ON_CEPH() {
         return STATE.guests.filter(function (g) { return g.storage === "ceph-rbd"; });
@@ -1243,6 +1347,8 @@
             BTB.appendChild(TR);
           });
         }
+	
+	FN_AFFICHER_BACKUPS_EXTERNES(CLUSTER.external_backups || {});
 
         // Section 5 : Inventaire CT / VM
         var GTB = document.getElementById("guests-tbody");
