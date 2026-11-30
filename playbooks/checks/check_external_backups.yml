@@ -1,0 +1,83 @@
+#
+# Auteur       : Julien Bierme
+# Fichier      : check_external_backups.yml
+# Description  : Sonde 10 de fraicheur et integrite des sauvegardes externes.
+#
+################################################################################
+
+# ------------------------------------ #
+#    DEBUT      check_external_backups #
+# ------------------------------------ #
+
+---
+- name: "Sonde 10 - Calcul de conformite des sauvegardes externes"
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      STAT_FILE="{{ controller_base_dir }}/state/external_backups_status.json"
+      DEF_DAYS="{{ external_backups_max_age_days | default(7) }}"
+      NOW_EPOCH=$(date +%s)
+      TARGETS=$(echo "{{ (external_backups_targets | default([])) | to_json | b64encode }}" | base64 -d)
+
+      if [ -s "$STAT_FILE" ] && jq -e . "$STAT_FILE" >/dev/null 2>&1
+      then
+        RAW=$(cat "$STAT_FILE")
+      else
+        RAW='{"machines":{}}'
+      fi
+
+      echo "$TARGETS" | jq --argjson raw "$RAW" --argjson now "$NOW_EPOCH" --argjson defd "$DEF_DAYS" '
+        def eval_type($cfg; $obj):
+          ($cfg.enabled // false) as $en |
+          ($cfg.max_age_days // $defd) as $maxd |
+          ($maxd * 86400) as $maxs |
+          if ($en | not) then
+            {status: "DISABLED", verified: true, age_days: null, max_age_days: $maxd, duration_sec: 0, timestamp: null, size_mb: 0, error: ""}
+          elif ($obj == null) then
+            {status: "NEVER", verified: false, age_days: null, max_age_days: $maxd, duration_sec: 0, timestamp: null, size_mb: 0, error: "Jamais executee"}
+          elif ($obj.status != "OK") then
+            ($obj + {max_age_days: $maxd, age_days: (if $obj.epoch then (($now - $obj.epoch) / 86400 | floor) else null end)})
+          elif (($now - ($obj.epoch // 0)) > $maxs) then
+            ($obj + {status: "EXPIRED", max_age_days: $maxd, age_days: (($now - $obj.epoch) / 86400 | floor), error: ("Sauvegarde de plus de " + ($maxd | tostring) + " jours")})
+          else
+            ($obj + {max_age_days: $maxd, age_days: (($now - $obj.epoch) / 86400 | floor)})
+          end;
+
+        def is_ok($st):
+          ($st == "OK") or ($st == "DISABLED");
+
+        [ .[] | . as $t | ($raw.machines[$t.id].types // {}) as $mt |
+          {
+            id: $t.id,
+            name: $t.name,
+            method: $t.method,
+            full_img: eval_type($t.types.full_img // {}; $mt.full_img),
+            zfs_sync: eval_type($t.types.zfs_sync // {}; $mt.zfs_sync),
+            projects: eval_type($t.types.projects // {}; $mt.projects)
+          }
+          | . + {
+              last_timestamp: ([.full_img.timestamp, .zfs_sync.timestamp, .projects.timestamp] | map(select(. != null)) | sort | last // null),
+              total_duration_sec: ((.full_img.duration_sec // 0) + (.zfs_sync.duration_sec // 0) + (.projects.duration_sec // 0)),
+              all_ok: (is_ok(.full_img.status) and is_ok(.zfs_sync.status) and is_ok(.projects.status))
+            }
+        ] | {
+          enabled: true,
+          max_age_days: $defd,
+          all_healthy: (all(.[]; .all_ok)),
+          machines: .
+        }
+      '
+  register: ext_bkp_probe_raw
+  changed_when: false
+  when: external_backups_enabled | default(false) | bool
+
+- name: "Sonde 10 - Exposition du fait external_backups_report"
+  ansible.builtin.set_fact:
+    external_backups_report: >-
+      {{ (ext_bkp_probe_raw.stdout | from_json)
+         if (external_backups_enabled | default(false) | bool and ext_bkp_probe_raw.stdout is defined)
+         else {'enabled': false, 'all_healthy': true, 'machines': []} }}
+
+# ---------------------------------------------------------------------------- #
+#                                    FIN                                       #
+# ---------------------------------------------------------------------------- #

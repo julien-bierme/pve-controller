@@ -15,6 +15,7 @@ inventory/security_hosts.yml
 inventory/group_vars/all/main.yml
 inventory/group_vars/all/web_guests.yml
 inventory/group_vars/all/ceph.yml
+inventory/group_vars/all/external_backups.yml
 
 # Certificats, cles privees et cache Python/Ansible
 *.key

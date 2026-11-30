@@ -1,0 +1,65 @@
+#
+# Auteur       : Julien Bierme
+# Fichier      : external_backups.yml
+# Description  : Inventaire declaratif des sauvegardes Pi et VM externes.
+#
+################################################################################
+
+# ------------------------------------ #
+#    DEBUT      external_backups.yml   #
+# ------------------------------------ #
+
+---
+external_backups_enabled: true
+external_backups_storage_node: "pve1"
+external_backups_base_dir: "/chemin/du/proxmox"
+external_backups_ssh_key_on_pve: "/root/.ssh/NOM_CLE"
+external_backups_max_age_days: 7
+external_backups_retention_days: 7
+
+# interval_days permet d'eviter de re-tirer 47 Go d'image chaque nuit tout en
+# garantissant une fraicheur strictement inferieure a 7 jours (ex: 5 jours).
+# Passe a 1 pour tout executer chaque jour.
+external_backups_targets:
+  - id: "raspberry_phenomenon"
+    name: "Raspberry-Phenomenon"
+    method: "local_push"
+    dest_dir_total: "REPERTOIRE BACKUP TOTAL"
+    dest_dir_projects: "REPERTOIRE FICHIER DE PROJET"
+    sentinel_tar: "etc/passwd"
+    sentinel_projects: "pve-controller"
+    types:
+      full_img:
+        enabled: true
+        interval_days: 5
+      full_tar:
+        enabled: true
+        interval_days: 3
+      projects:
+        enabled: true
+        interval_days: 1
+
+  - id: "NOM_MACHINE"
+    name: "NOM FRIENDLY MACHINE"
+    method: "remote_pull"
+    ssh_host: "IP_MACHINE"
+    ssh_port: 22
+    ssh_user: "bkp-pull"
+    dest_dir_total: "REPERTOIRE BACKUP TOTAL"
+    dest_dir_projects: "REPERTOIRE FICHIER DE PROJET"
+    sentinel_tar: "etc/passwd"
+    sentinel_projects: "etc/nginx"
+    types:
+      full_img:
+        enabled: true
+        interval_days: 5
+      full_tar:
+        enabled: true
+        interval_days: 3
+      projects:
+        enabled: true
+        interval_days: 1
+
+# ---------------------------------------------------------------------------- #
+#                                    FIN                                       #
+# ---------------------------------------------------------------------------- #

@@ -293,6 +293,10 @@
       when: item.need_migration | bool
       changed_when: true
 
+    - name: "Maintenance - Sauvegardes completes Pi et VM externes sur BULK"
+      ansible.builtin.include_tasks: ../tasks/task_external_backups.yml
+      when: external_backups_enabled | default(false) | bool
+
     - name: "Etape 6 - Restauration du mode initial ({{ initial_mode }}) apres maintenance"
       ansible.builtin.include_tasks: switch_mode_tasks.yml
       vars:

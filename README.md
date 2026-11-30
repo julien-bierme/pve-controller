@@ -35,6 +35,12 @@ Fonctions principales :
 | `ha` | `pve1` + `pve2` 24/7 | Nœud nominal (`home-pveX`) | Active | Arrêté | Armée | Non |
 | `ceph` | `pve1` + `pve2` 24/7 | Nœud nominal (`home-pveX`) | Active (hors-HA) / Exclue (HA) | Actif (`HEALTH_OK`) | Armée | Non |
 
+### Sauvegardes externes Zero-Transit & persistance hors-ligne
+* **Architecture Zero-Transit** : lors du cycle `daily_maintenance.yml`, le Raspberry Pi orchestre la sauvegarde de son propre système (`local_push`) ainsi que des VM externes joignables via WireGuard (`remote_pull` exécuté directement par `pve1`, 0 transit par le Pi).
+* **Stockage incrémental ZFS prêt pour PBS** : synchronisation `rsync -aAX --inplace --numeric-ids` vers des datasets dédiés (`zfs-hdd-bulk/pbs-staging/<id>`) avec snapshots quotidiens en lecture seule (rétention 30 jours, audit des changements via `zfs diff`), couplée à une copie locale incrémentale des dossiers Projets avec `chown` différentiel automatique.
+* **Sonde 10 & cache hors-ligne** : contrôle permanent de la fraîcheur des sauvegardes externes (seuil 7 jours) dans la section 5 du tableau de bord, et conservation de l'affichage des réplications `pvesr` et sauvegardes `vzdump` lorsque tous les nœuds PVE sont éteints.
+* **Documentation détaillée** : [docs/external-backups.md](docs/external-backups.md).
+
 ## Pile technique
 
 * **Contrôleur** : Debian / Raspberry Pi OS / Ubuntu, Python 3 (stdlib uniquement), Ansible, Bash, `jq`, `flock`, `wakeonlan`, Nginx, `corosync-qnetd`.
@@ -47,3 +53,4 @@ Fonctions principales :
 3. [Installation](docs/INSTALLATION.md) — Déploiement complet pas à pas (nœuds PVE, contrôleur, QDevice, Nginx, systemd, `setup_ceph.yml`).
 4. [Sécurité](docs/SECURITY.md) — Reverse-proxy Nginx, cookie HMAC, sandbox systemd, durcissement SSH et checklist d'audit Bash.
 5. [Exploitation & Sauvegarde](docs/OPERATIONS.md) — Commandes CLI, interface Web, sauvegarde/restauration et dépannage rapide.
+6. [Sauvegarde de machine externe](docs/external-backups.md) — Utilisation de sauvegardes externes Zero-Transit & persistance hors-ligne

@@ -26,6 +26,9 @@
 - name: "Audit - Sonde 9 (Cluster Ceph et volumes RBD)"
   ansible.builtin.include_tasks: ../checks/check_ceph.yml
 
+- name: "Sonde 10 - Sauvegardes externes (Pi et VM externes)"
+  ansible.builtin.include_tasks: ../checks/check_external_backups.yml
+
 - name: "Audit - Lecture du mode actif courant"
   ansible.builtin.shell:
     executable: /bin/bash
@@ -44,6 +47,48 @@
   register: check_timestamp
   changed_when: false
 
+- name: "Audit - Lecture du cache precedent si tous les PVE sont eteints"
+  ansible.builtin.slurp:
+    src: "{{ controller_base_dir }}/state/cluster_status.json"
+  register: prev_status_slurp
+  failed_when: false
+  when: (online_pve_nodes | default([]) | length) == 0
+
+- name: "Audit - Decodage du cache precedent"
+  ansible.builtin.set_fact:
+    prev_cluster_status: >-
+      {{ (prev_status_slurp.content | b64decode | from_json)
+         if (prev_status_slurp is defined and prev_status_slurp.content is defined)
+         else {} }}
+  when: (online_pve_nodes | default([]) | length) == 0
+
+- name: "Audit - Preservation des donnees d'affichage replication et backups hors-ligne"
+  ansible.builtin.set_fact:
+    replication_report_out: >-
+      {{
+        (replication_report | default({})) | combine({
+          'jobs_detail': (prev_cluster_status | default({})).get('replication', {}).get('jobs_detail', []),
+          'from_cache': true,
+          'cached_at': (prev_cluster_status | default({})).get('timestamp', '')
+        })
+        if ((online_pve_nodes | default([]) | length) == 0
+            and ((prev_cluster_status | default({})).get('replication', {}).get('jobs_detail', []) | length) > 0)
+        else (replication_report | default({}))
+      }}
+    backups_report_out: >-
+      {{
+        (backups_report | default({})) | combine({
+          'schedules': (prev_cluster_status | default({})).get('backups', {}).get('schedules', []),
+          'recent_runs': (prev_cluster_status | default({})).get('backups', {}).get('recent_runs', []),
+          'from_cache': true,
+          'cached_at': (prev_cluster_status | default({})).get('timestamp', '')
+        })
+        if ((online_pve_nodes | default([]) | length) == 0
+            and (((prev_cluster_status | default({})).get('backups', {}).get('schedules', []) | length) > 0
+                 or ((prev_cluster_status | default({})).get('backups', {}).get('recent_runs', []) | length) > 0))
+        else (backups_report | default({}))
+      }}
+
 - name: "Audit - Sauvegarde atomique dans state/cluster_status.json"
   ansible.builtin.copy:
     content: |
@@ -55,12 +100,13 @@
           'reachability': reachability_report,
           'quorum': quorum_report,
           'ha': ha_report,
-          'replication': replication_report,
+          'replication': replication_report_out,
           'guests': guests_report,
           'activity': activity_report,
           'web_guests': web_guests_report,
-          'backups': backups_report,
-          'ceph': ceph_report
+          'backups': backups_report_out,
+          'ceph': ceph_report,
+          'external_backups': external_backups_report
         } | to_nice_json
       }}
     dest: "{{ controller_state_file }}"

@@ -246,6 +246,10 @@ function FN_AFFICHER_REPLI_ET_BACKUPS(REPL, BACKUPS)
         }
 
         var DUREE = J.duration ? Math.round(J.duration) + "s" : "--";
+	if (REPL && REPL.from_cache)
+        {
+          PILL = '<span class="status-pill pill-neutral">DERNIER ÉTAT (PVE ÉTEINTS)</span>';
+        }
         TR.innerHTML = (
           "<td><strong>" + J.id + "</strong> (CT/VM " + J.guest + ")</td>"
           + "<td>" + (J.source || "?") + " &rarr; " + J.target + "</td>"
@@ -260,6 +264,10 @@ function FN_AFFICHER_REPLI_ET_BACKUPS(REPL, BACKUPS)
   }
 
   var BOX_SCHED = document.getElementById("backup-schedules-box");
+  if (BACKUPS && BACKUPS.from_cache)
+  {
+    BOX_SCHED.textContent = "[PVE éteints — dernier relevé] " + BOX_SCHED.textContent;
+  }
   var SCHEDS = (BACKUPS && BACKUPS.schedules) ? BACKUPS.schedules : [];
   if (BOX_SCHED)
   {
@@ -322,6 +330,90 @@ function FN_AFFICHER_REPLI_ET_BACKUPS(REPL, BACKUPS)
         TBODY_B.appendChild(TR_B);
       }
     }
+  }
+}
+
+// @description Genere une pastille HTML pour un type de backup externe
+// @arg $1 object Objet etat d'un type (full_img, zfs_sync ou projects)
+// @return string Code HTML de la pastille
+// @example
+//   var HTML = FN_PASTILLE_BACKUP_EXT(M.zfs_sync);
+function FN_PASTILLE_BACKUP_EXT(ITEM)
+{
+  if (!ITEM || ITEM.status === "NEVER")
+  {
+    return '<span class="status-pill pill-neutral">JAMAIS</span>';
+  }
+  if (ITEM.status === "DISABLED")
+  {
+    return '<span class="status-pill pill-neutral">N/A</span>';
+  }
+  if (ITEM.status === "OK")
+  {
+    var DETAIL = (ITEM.size_mb || 0) + " Mo, " + (ITEM.age_days || 0) + "j";
+    if (ITEM.snap_count)
+    {
+      DETAIL += " | " + ITEM.snap_count + " snap(s)";
+    }
+    return '<span class="status-pill pill-ok">OK (' + DETAIL + ")</span>";
+  }
+  if (ITEM.status === "EXPIRED")
+  {
+    var LIM = ITEM.max_age_days || 7;
+    return (
+      '<span class="status-pill pill-warn">EXPIRE ('
+      + (ITEM.age_days || 0) + "j &gt; " + LIM + "j)</span>"
+    );
+  }
+  var ERR = String(ITEM.error || "").replace(/"/g, "&quot;");
+  return '<span class="status-pill pill-danger" title="' + ERR + '">ECHEC</span>';
+}
+
+// @description Remplit le tableau des sauvegardes externes (Pi et VM externes)
+// @arg $1 object Rapport CLUSTER.external_backups issu de la Sonde 10
+// @return void
+// @example
+//   FN_AFFICHER_BACKUPS_EXTERNES(CLUSTER.external_backups);
+function FN_AFFICHER_BACKUPS_EXTERNES(EXT)
+{
+  var TBODY = document.getElementById("ext-backups-tbody");
+  if (!TBODY)
+  {
+    return;
+  }
+  TBODY.innerHTML = "";
+
+  if (!EXT || !Array.isArray(EXT.machines) || EXT.machines.length === 0)
+  {
+    FN_PASTILLE("ext-bkp-global-badge", "INACTIF", "pill-neutral");
+    TBODY.innerHTML = (
+      '<tr><td colspan="6" class="muted-cell">Aucune sauvegarde externe configuree</td></tr>'
+    );
+    return;
+  }
+
+  FN_PASTILLE(
+    "ext-bkp-global-badge",
+    EXT.all_healthy ? "CONFORME" : "ANOMALIE / EXPIRE",
+    EXT.all_healthy ? "pill-ok" : "pill-danger"
+  );
+
+  for (var I = 0; I < EXT.machines.length; I++)
+  {
+    var M = EXT.machines[I];
+    var DATE_TXT = M.last_timestamp
+      ? M.last_timestamp.replace("T", " ").slice(0, 16)
+      : "Jamais";
+    var TR = document.createElement("tr");
+    TR.innerHTML = (
+      "<td><strong>" + M.name + "</strong></td>"
+      + "<td>" + DATE_TXT + "</td>"
+      + "<td>" + FN_FORMATER_DUREE(M.total_duration_sec) + "</td>"
+      + "<td>" + FN_PASTILLE_BACKUP_EXT(M.full_img) + "</td>"
+      + "<td>" + FN_PASTILLE_BACKUP_EXT(M.zfs_sync) + "</td>"
+      + "<td>" + FN_PASTILLE_BACKUP_EXT(M.projects) + "</td>"
+    );
+    TBODY.appendChild(TR);
   }
 }
 
@@ -665,6 +757,7 @@ function FN_METTRE_A_JOUR_UI(DONNEES)
 
   FN_AFFICHER_CT_WEB(CLUSTER.web_guests || []);
   FN_AFFICHER_REPLI_ET_BACKUPS(REPL, BACKUPS);
+  FN_AFFICHER_BACKUPS_EXTERNES(CLUSTER.external_backups || {});
   FN_AFFICHER_TABLEAU_INVITES(GUESTS.guests || []);
   FN_GERER_ETAT_JOB(DONNEES.job || {});
 }
