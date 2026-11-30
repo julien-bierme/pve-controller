@@ -21,8 +21,8 @@ external_backups_retention_days: 7
 # garantissant une fraicheur strictement inferieure a 7 jours (ex: 5 jours).
 # Passe a 1 pour tout executer chaque jour.
 external_backups_targets:
-  - id: "raspberry_phenomenon"
-    name: "Raspberry-Phenomenon"
+  - id: "raspberry"
+    name: "Raspberry"
     method: "local_push"
     dest_dir_total: "REPERTOIRE BACKUP TOTAL"
     dest_dir_projects: "REPERTOIRE FICHIER DE PROJET"
