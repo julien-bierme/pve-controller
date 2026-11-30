@@ -1,7 +1,7 @@
 #
 # Auteur       : Julien Bierme
 # Fichier      : task_external_backups.yml
-# Description  : Execute, teste et enregistre les backups ZFS, Projets et IMG.
+# Description  : Execute, teste et enregistre les backups ZFS, Projets directs et IMG.
 #
 ################################################################################
 
@@ -32,7 +32,7 @@
   changed_when: false
   when: external_backups_enabled | default(false) | bool
 
-- name: "ExtBackup - Execution ZFS rsync, Projets local et IMG par cible"
+- name: "ExtBackup - Execution ZFS rsync, Projets directs et IMG par cible"
   ansible.builtin.shell:
     executable: /bin/bash
     cmd: |
@@ -48,7 +48,6 @@
       DIR_TOTAL="$BASE_DIR/{{ item.dest_dir_total }}"
       DIR_PROJ="$BASE_DIR/{{ item.dest_dir_projects }}"
       ZFS_DS="{{ item.zfs_dataset }}"
-      ZFS_EN="{{ item.types.zfs_sync.enabled | default(true) | lower }}"
       RET_IMG="{{ external_backups_img_retention_days | default(35) }}"
       RET_SNAP="{{ external_backups_zfs_snap_retention_days | default(30) }}"
       FORCE_RUN="{{ force_external_backups | default(false) | lower }}"
@@ -58,8 +57,8 @@
       REM_USER="{{ item.ssh_user | default('bkp-pull') }}"
       SENT_ZFS="{{ item.sentinel_zfs | default('etc/passwd') }}"
       SENT_PROJ="{{ item.sentinel_projects | default('') }}"
-      PROJ_PATHS_B64="{{ (item.projects_paths | default([])) | join('\n') | b64encode }}"
-      PROJ_EXCL_B64="{{ (item.projects_excludes | default([])) | join('\n') | b64encode }}"
+      PROJ_PATHS_STR="{{ (item.projects_paths | default([])) | join('|') }}"
+      PROJ_EXCL_STR="{{ (item.projects_excludes | default([])) | join('|') }}"
       SSH_OPTS="-o BatchMode=yes -o ConnectTimeout=20 -o ServerAliveInterval=30 -o ServerAliveCountMax=3"
       if [ -n "$PVE_KEY" ]
       then
@@ -235,187 +234,118 @@
       REMOTE_ZFS
       }
 
-      # @description Synchronise les dossiers projets (depuis ZFS ou en direct) + chown.
+      # @description Synchronise les dossiers projets en direct depuis la source + chown.
       # @arg Aucun.
-      # @stdout OK:<size_mb>:<mode> ou ERR:<message>.
+      # @stdout OK:<size_mb>:sync-direct ou ERR:<message>.
       # @exitcode 0 Si valide, 1 sinon.
-      FN_SYNC_PROJECTS()
+      FN_SYNC_PROJECTS_DIRECT()
       {
-        Q_DS=$(printf '%q' "$ZFS_DS")
         Q_DEST=$(printf '%q' "$DIR_PROJ")
         Q_SENT=$(printf '%q' "$SENT_PROJ")
-        Q_PATHS=$(printf '%q' "$PROJ_PATHS_B64")
-        Q_EXCL=$(printf '%q' "$PROJ_EXCL_B64")
+        Q_PATHS=$(printf '%q' "$PROJ_PATHS_STR")
+        Q_EXCL=$(printf '%q' "$PROJ_EXCL_STR")
         Q_OWN=$(printf '%q' "$CHOWN_CONF")
         Q_BASE=$(printf '%q' "$BASE_DIR")
-        Q_ZEN=$(printf '%q' "$ZFS_EN")
         Q_METH=$(printf '%q' "$METHOD")
         Q_KEY=$(printf '%q' "$SSH_KEY_PVE")
         Q_RUSER=$(printf '%q' "$REM_USER")
         Q_RHOST=$(printf '%q' "$REM_HOST")
         Q_RPORT=$(printf '%q' "$REM_PORT")
 
-        # Si zfs_sync est desactive sur le Pi (local_push), pousse uniquement les dossiers projets
-        if [ "$ZFS_EN" != "true" ] && [ "$METHOD" = "local_push" ]
+        ssh $SSH_OPTS "$PVE_USER@$PVE_IP" "sudo mkdir -p $Q_DEST" >/dev/null 2>&1
+
+        if [ "$METHOD" = "local_push" ]
         then
-          Q_DIR_P=$(printf '%q' "$DIR_PROJ")
-          ssh $SSH_OPTS "$PVE_USER@$PVE_IP" "sudo mkdir -p $Q_DIR_P" >/dev/null 2>&1
-          IFS=$'\n'
-          set -f
-          LOCAL_SRCS=()
-          NB_LOC=0
-          for REL in $(echo "$PROJ_PATHS_B64" | base64 -d)
-          do
-            REL="${REL#/}"
-            if [ -n "$REL" ] && [ -e "/$REL" ]
-            then
-              LOCAL_SRCS+=("/./$REL")
-              NB_LOC=$((NB_LOC + 1))
-            fi
-          done
-          LOCAL_EXCL=()
-          for MOTIF in $(echo "$PROJ_EXCL_B64" | base64 -d)
-          do
-            if [ -n "$MOTIF" ]
-            then
-              LOCAL_EXCL+=("--exclude=$MOTIF")
-            fi
-          done
-          set +f
-          unset IFS
-
-          if [ "$NB_LOC" -eq 0 ]
+          if ! sudo /usr/local/sbin/bkp-pull-stream.bash push_projects >/dev/null
           then
-            echo "ERR:Aucun dossier projet local trouve"
-            return 1
-          fi
-
-          rsync -rltR --inplace --delete --delete-excluded \
-            --no-owner --no-group --no-perms --chmod=D750,F640 \
-            --rsync-path="sudo rsync" \
-            -e "ssh $SSH_OPTS" \
-            "${LOCAL_EXCL[@]}" -- "${LOCAL_SRCS[@]}" \
-            "$PVE_USER@$PVE_IP:$DIR_PROJ/" >/dev/null
-          LOC_RC=$?
-          if [ "$LOC_RC" -ne 0 ] && [ "$LOC_RC" -ne 24 ]
-          then
-            echo "ERR:Echec rsync direct projets Pi (rc=$LOC_RC)"
+            echo "ERR:Echec push_projects direct depuis le controleur"
             return 1
           fi
         fi
 
         ssh $SSH_OPTS "$PVE_USER@$PVE_IP" \
-          "sudo bash -s -- $Q_DS $Q_DEST $Q_SENT $Q_PATHS $Q_EXCL $Q_OWN $Q_BASE $Q_ZEN $Q_METH $Q_KEY $Q_RUSER $Q_RHOST $Q_RPORT" << 'REMOTE_PROJ'
-          ZFS_DS="$1"
-          DEST_D="$2"
-          SENT_PROJ="$3"
-          PATHS_B64="$4"
-          EXCL_B64="$5"
-          OWN_CONF="$6"
-          BASE_REF="$7"
-          ZFS_EN="$8"
-          METHOD="$9"
-          SSH_KEY="${10}"
-          REM_USER="${11}"
-          REM_HOST="${12}"
-          REM_PORT="${13}"
+          "sudo bash -s -- $Q_DEST $Q_SENT $Q_PATHS $Q_EXCL $Q_OWN $Q_BASE $Q_METH $Q_KEY $Q_RUSER $Q_RHOST $Q_RPORT" << 'REMOTE_PROJ'
+          DEST_D="$1"
+          SENT_PROJ="$2"
+          PATHS_STR="$3"
+          EXCL_STR="$4"
+          OWN_CONF="$5"
+          BASE_REF="$6"
+          METHOD="$7"
+          SSH_KEY="$8"
+          REM_USER="$9"
+          REM_HOST="${10}"
+          REM_PORT="${11}"
 
           mkdir -p "$DEST_D"
 
-          if [ "$ZFS_EN" = "true" ]
+          if [ "$METHOD" = "remote_pull" ]
           then
-            MNT_DIR=$(zfs get -H -o value mountpoint "$ZFS_DS" 2>/dev/null)
-            if [ -z "$MNT_DIR" ] || [ ! -d "$MNT_DIR" ]
+            if [ -z "$PATHS_STR" ]
             then
-              echo "ERR:Dataset ZFS introuvable ($ZFS_DS)"
+              echo "ERR:Aucun chemin projet configure dans projects_paths"
               exit 1
             fi
 
-            IFS=$'\n'
-            set -f
-            SRCS=()
-            NB_SRCS=0
-            for REL in $(echo "$PATHS_B64" | base64 -d)
-            do
-              REL="${REL#/}"
-              if [ -n "$REL" ] && [ -e "$MNT_DIR/$REL" ]
-              then
-                SRCS+=("$REL")
-                NB_SRCS=$((NB_SRCS + 1))
-              fi
-            done
             EXCL_ARGS=()
-            for MOTIF in $(echo "$EXCL_B64" | base64 -d)
+            while IFS= read -r MOTIF
             do
               if [ -n "$MOTIF" ]
               then
                 EXCL_ARGS+=("--exclude=$MOTIF")
               fi
-            done
-            set +f
-            unset IFS
+            done < <(printf '%s\n' "$EXCL_STR" | tr '|' '\n')
 
-            if [ "$NB_SRCS" -eq 0 ]
-            then
-              echo "ERR:Aucun dossier projet trouve dans $MNT_DIR"
-              exit 1
-            fi
+            CTL_SOCK="/tmp/bkp-proj-$$.sock"
+            SSH_CMD="ssh -i $SSH_KEY -p $REM_PORT -o BatchMode=yes -o ConnectTimeout=20 -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o StrictHostKeyChecking=accept-new -o ControlMaster=auto -o ControlPersist=30s -o ControlPath=$CTL_SOCK"
+            OK_CNT=0
+            LAST_ERR=""
 
-            (cd "$MNT_DIR" && rsync -rltR --inplace --delete --delete-excluded \
-              --no-owner --no-group --no-perms --chmod=D750,F640 \
-              "${EXCL_ARGS[@]}" -- "${SRCS[@]}" "$DEST_D/") >/dev/null
-            RC=$?
-            if [ "$RC" -ne 0 ] && [ "$RC" -ne 24 ]
-            then
-              echo "ERR:Echec rsync local projets (rc=$RC)"
-              exit 1
-            fi
-            MODE_TAG="sync-local"
-          elif [ "$METHOD" = "remote_pull" ]
-          then
-            IFS=$'\n'
-            set -f
-            REM_SRCS=()
-            NB_SRCS=0
-            for REL in $(echo "$PATHS_B64" | base64 -d)
+            while IFS= read -r REL
             do
               REL="${REL#/}"
-              if [ -n "$REL" ]
+              if [ -z "$REL" ]
               then
-                REM_SRCS+=("$REM_USER@$REM_HOST:/./$REL")
-                NB_SRCS=$((NB_SRCS + 1))
+                continue
               fi
-            done
-            EXCL_ARGS=()
-            for MOTIF in $(echo "$EXCL_B64" | base64 -d)
-            do
-              if [ -n "$MOTIF" ]
-              then
-                EXCL_ARGS+=("--exclude=$MOTIF")
-              fi
-            done
-            set +f
-            unset IFS
 
-            if [ "$NB_SRCS" -eq 0 ]
+              ERR_OUT=$(rsync -rltR --inplace --delete --delete-excluded \
+                --no-owner --no-group --no-perms --chmod=D750,F640 \
+                "${EXCL_ARGS[@]}" \
+                -e "$SSH_CMD" \
+                "$REM_USER@$REM_HOST:/$REL" "$DEST_D/" 2>&1 >/dev/null)
+              RC=$?
+
+              if [ "$RC" -eq 0 ] || [ "$RC" -eq 24 ]
+              then
+                OK_CNT=$((OK_CNT + 1))
+                continue
+              fi
+
+              # Ignore proprement un chemin optionnel absent sur la VM (ex: /etc/restic)
+              if [ "$RC" -eq 23 ] && echo "$ERR_OUT" | grep -q "No such file or directory"
+              then
+                continue
+              fi
+
+              LAST_ERR="Echec pull projets /$REL (rc=$RC)"
+              break
+            done < <(printf '%s\n' "$PATHS_STR" | tr '|' '\n')
+
+            ssh -S "$CTL_SOCK" -O exit "$REM_USER@$REM_HOST" >/dev/null 2>&1 || true
+            rm -f "$CTL_SOCK"
+
+            if [ -n "$LAST_ERR" ]
             then
-              echo "ERR:Aucun dossier projet configure pour pull direct"
+              echo "ERR:$LAST_ERR"
               exit 1
             fi
 
-            rsync -rltR --inplace --delete --delete-excluded \
-              --no-owner --no-group --no-perms --chmod=D750,F640 \
-              -e "ssh -i $SSH_KEY -p $REM_PORT -o BatchMode=yes -o ConnectTimeout=20 -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o StrictHostKeyChecking=accept-new" \
-              "${EXCL_ARGS[@]}" -- "${REM_SRCS[@]}" "$DEST_D/" >/dev/null
-            RC=$?
-            if [ "$RC" -ne 0 ] && [ "$RC" -ne 24 ]
+            if [ "$OK_CNT" -eq 0 ]
             then
-              echo "ERR:Echec rsync direct projets distant (rc=$RC)"
+              echo "ERR:Aucun chemin de projects_paths trouve sur $REM_HOST"
               exit 1
             fi
-            MODE_TAG="sync-direct"
-          else
-            MODE_TAG="sync-direct"
           fi
 
           if [ -n "$SENT_PROJ" ] && [ ! -e "$DEST_D/$SENT_PROJ" ]
@@ -449,7 +379,7 @@
           fi
 
           SIZE_MB=$(du -sm "$DEST_D" | awk '{print $1}')
-          echo "OK:$SIZE_MB:$MODE_TAG"
+          echo "OK:$SIZE_MB:sync-direct"
       REMOTE_PROJ
       }
 
@@ -552,7 +482,7 @@
 
         if [ "$T_KEY" = "projects" ]
         then
-          VER_OUT=$(FN_SYNC_PROJECTS)
+          VER_OUT=$(FN_SYNC_PROJECTS_DIRECT)
           VER_RC=$?
           T_DUR=$(($(date +%s) - T_START))
 

@@ -2,9 +2,9 @@
 #
 # Auteur       : Julien Bierme
 # Fichier      : bkp-pull-stream.bash
-# Description  : Flux lecture seule projects, full_img, rrsync et push_rsync.
-# Usage        : bkp-pull-stream.bash [-h] [-v] [projects|full_img|push_rsync]
-# Dependances  : bash, tar, dd, gzip, sync, readlink, dirname
+# Description  : Flux lecture seule projects, full_img, rrsync, push_rsync et push_projects.
+# Usage        : bkp-pull-stream.bash [-h] [-v] [projects|full_img|push_rsync|push_projects]
+# Dependances  : bash, tar, dd, gzip, rsync, sync, readlink, dirname
 #
 ################################################################################
 
@@ -28,7 +28,7 @@ fi
 # ---------------------------------------------------------------------------- #
 
 NOM_SCRIPT="bkp-pull-stream"
-VERSION_SCRIPT="3.0.0"
+VERSION_SCRIPT="3.1.0"
 
 # Codes retour conformes a sysexits.h
 EX_OK=0
@@ -57,7 +57,7 @@ CODE_RSYNC=0
 # @example FN_AIDE
 FN_AIDE()
 {
-  echo "Usage : $NOM_SCRIPT [-h] [-v] <projects|full_img|push_rsync>"
+  echo "Usage : $NOM_SCRIPT [-h] [-v] <projects|full_img|push_rsync|push_projects>"
   echo "  -h, --help     Affiche cette aide."
   echo "  -v, --version  Affiche la version du script."
 }
@@ -111,6 +111,7 @@ FN_FLUX_PROJETS()
   fi
 
   OPTS_EXCL=""
+  set -f
   for MOTIF in $EXCLUSIONS_PROJETS
   do
     OPTS_EXCL="$OPTS_EXCL --exclude=$MOTIF"
@@ -119,6 +120,9 @@ FN_FLUX_PROJETS()
   FN_DETECTER_COMPRESSEUR
   tar --numeric-owner --acls --xattrs --warning=no-file-changed \
     $OPTS_EXCL -I "$CMD_COMP -$NIVEAU_GZIP" -cf - -C / $LISTE_EXISTANTS
+  CODE_RSYNC=$?
+  set +f
+  exit $CODE_RSYNC
 }
 
 # @description Diffuse l'image brute compressee du disque systeme.
@@ -160,7 +164,7 @@ FN_FLUX_RRSYNC()
 # @description Pousse le systeme local en rsync incremental vers le dataset ZFS.
 # @arg Aucun.
 # @stdout Statistiques rsync.
-# @exitcode 0 Si rsync retourne 0 ou 24 (fichiers ephemeres disparus).
+# @exitcode 0 Si rsync retourne 0 ou 24.
 # @example FN_PUSH_RSYNC
 FN_PUSH_RSYNC()
 {
@@ -190,6 +194,56 @@ FN_PUSH_RSYNC()
     exit $EX_OK
   fi
   FN_ANOMALIE $EX_IOERR "Echec push_rsync (code $CODE_RSYNC)."
+}
+
+# @description Pousse uniquement les dossiers projets en rsync incremental direct.
+# @arg Aucun.
+# @stdout Statistiques rsync.
+# @exitcode 0 Si rsync retourne 0 ou 24.
+# @example FN_PUSH_PROJECTS
+FN_PUSH_PROJECTS()
+{
+  if [ -z "$DEST_RSYNC_SSH" ] || [ -z "$DEST_PROJ_DIR" ]
+  then
+    FN_ANOMALIE $EX_NOINPUT "Destination push_projects non configuree."
+  fi
+
+  LISTE_EXISTANTS=""
+  for CHEMIN in $CHEMINS_PROJETS
+  do
+    if [ -e "$CHEMIN" ]
+    then
+      LISTE_EXISTANTS="$LISTE_EXISTANTS $CHEMIN"
+    fi
+  done
+
+  if [ -z "$LISTE_EXISTANTS" ]
+  then
+    FN_ANOMALIE $EX_NOINPUT "Aucun dossier projet local existant."
+  fi
+
+  OPTS_EXCL=""
+  set -f
+  for MOTIF in $EXCLUSIONS_PROJETS
+  do
+    OPTS_EXCL="$OPTS_EXCL --exclude=$MOTIF"
+  done
+
+  # -s (--protect-args) preserve les espaces dans DEST_PROJ_DIR cote serveur
+  rsync -rltRs --inplace --delete --delete-excluded --stats \
+    --no-owner --no-group --no-perms --chmod=D750,F640 \
+    $OPTS_EXCL \
+    --rsync-path="sudo rsync" \
+    -e "sudo -u $USER_SSH_LOCAL ssh -o BatchMode=yes -o ConnectTimeout=20 -o ServerAliveInterval=30 -o ServerAliveCountMax=3" \
+    $LISTE_EXISTANTS "$DEST_RSYNC_SSH:$DEST_PROJ_DIR/"
+  CODE_RSYNC=$?
+  set +f
+
+  if [ "$CODE_RSYNC" -eq 0 ] || [ "$CODE_RSYNC" -eq 24 ]
+  then
+    exit $EX_OK
+  fi
+  FN_ANOMALIE $EX_IOERR "Echec push_projects (code $CODE_RSYNC)."
 }
 
 # ---------------------------------------------------------------------------- #
@@ -243,6 +297,12 @@ fi
 if [ "$MODE_FLUX" = "push_rsync" ] && [ -z "$SSH_ORIGINAL_COMMAND" ]
 then
   FN_PUSH_RSYNC
+  exit $?
+fi
+
+if [ "$MODE_FLUX" = "push_projects" ] && [ -z "$SSH_ORIGINAL_COMMAND" ]
+then
+  FN_PUSH_PROJECTS
   exit $?
 fi
 
