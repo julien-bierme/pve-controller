@@ -13,5 +13,5 @@ Environment="PYTHONUNBUFFERED=1"
 Environment="ANSIBLE_FORCE_COLOR=0"
 Environment="PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 ExecStart=/home/ansible/pve-controller/scripts/daily_maintenance.bash
-NoNewPrivileges=true
+NoNewPrivileges=false
 ProtectSystem=full

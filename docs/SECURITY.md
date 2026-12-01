@@ -74,7 +74,7 @@ server {
         limit_except GET { deny all; }
         limit_req zone=pve_login burst=3 nodelay;
         access_log off;
-        proxy_pass [http://127.0.0.1:8080](http://127.0.0.1:8080);
+        proxy_pass http://127.0.0.1:8080;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-Proto https;
@@ -83,7 +83,7 @@ server {
     location = /api/action {
         limit_except POST { deny all; }
         limit_req zone=pve_actions burst=4 nodelay;
-        proxy_pass [http://127.0.0.1:8080](http://127.0.0.1:8080);
+        proxy_pass http://127.0.0.1:8080;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-Proto https;
@@ -93,7 +93,7 @@ server {
     location / {
         limit_except GET HEAD { deny all; }
         limit_req zone=pve_global burst=20 nodelay;
-        proxy_pass [http://127.0.0.1:8080](http://127.0.0.1:8080);
+        proxy_pass http://127.0.0.1:8080;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-Proto https;

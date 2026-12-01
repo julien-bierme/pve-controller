@@ -1,7 +1,7 @@
 #
 # Auteur       : Julien Bierme
-# Fichier      : external_backups.yml
-# Description  : Inventaire declaratif des sauvegardes Pi et VM externes.
+# Fichier      : external_backups.yml.defaults
+# Description  : Modele anonymise des sauvegardes Pi et VM externes.
 #
 ################################################################################
 
@@ -10,55 +10,80 @@
 # ------------------------------------ #
 
 ---
-external_backups_enabled: true
+external_backups_enabled: false
 external_backups_storage_node: "pve1"
-external_backups_base_dir: "/chemin/du/proxmox"
-external_backups_ssh_key_on_pve: "/root/.ssh/NOM_CLE"
+external_backups_base_dir: "/zfs-hdd-bulk/chemin/Backups"
+external_backups_chown: "auto"
+external_backups_zfs_staging_pool: "zfs-hdd-bulk/pbs-staging"
+external_backups_ssh_key_on_pve: "/root/.ssh/id_ed25519_bkp_pull"
 external_backups_max_age_days: 7
 external_backups_retention_days: 7
+external_backups_img_retention_days: 35
+external_backups_zfs_snap_retention_days: 30
 
-# interval_days permet d'eviter de re-tirer 47 Go d'image chaque nuit tout en
-# garantissant une fraicheur strictement inferieure a 7 jours (ex: 5 jours).
-# Passe a 1 pour tout executer chaque jour.
 external_backups_targets:
-  - id: "raspberry"
-    name: "Raspberry"
+  - id: "controller_pi"
+    name: "Controller-Pi"
     method: "local_push"
-    dest_dir_total: "REPERTOIRE BACKUP TOTAL"
-    dest_dir_projects: "REPERTOIRE FICHIER DE PROJET"
-    sentinel_tar: "etc/passwd"
-    sentinel_projects: "pve-controller"
+    dest_dir_total: "Controller-Pi/Backup Totale"
+    dest_dir_projects: "Controller-Pi/Fichiers Projets"
+    zfs_dataset: "zfs-hdd-bulk/pbs-staging/controller_pi"
+    sentinel_zfs: "etc/passwd"
+    sentinel_projects: "home/ansible/pve-controller/playbooks"
+    projects_paths:
+      - "home/ansible/pve-controller"
+      - "etc/nginx/sites-available/pve-controller"
+      - "etc/ssl/pve-controller"
+      - "etc/corosync/qnetd"
+      - "etc/ssh/sshd_config.d"
+    projects_excludes:
+      - "*.tmp"
+      - "state/*.lock"
     types:
       full_img:
+        enabled: false
+        interval_days: 28
+        max_age_days: 35
+      zfs_sync:
         enabled: true
-        interval_days: 5
-      full_tar:
-        enabled: true
-        interval_days: 3
+        interval_days: 1
+        max_age_days: 7
       projects:
         enabled: true
         interval_days: 1
+        max_age_days: 7
 
-  - id: "NOM_MACHINE"
-    name: "NOM FRIENDLY MACHINE"
+  - id: "vps_externe_01"
+    name: "VPS-Externe-01"
     method: "remote_pull"
-    ssh_host: "IP_MACHINE"
+    ssh_host: "10.0.0.10"
     ssh_port: 22
     ssh_user: "bkp-pull"
-    dest_dir_total: "REPERTOIRE BACKUP TOTAL"
-    dest_dir_projects: "REPERTOIRE FICHIER DE PROJET"
-    sentinel_tar: "etc/passwd"
+    dest_dir_total: "VPS-Externe-01/Backup Totale"
+    dest_dir_projects: "VPS-Externe-01/Fichier Projets"
+    zfs_dataset: "zfs-hdd-bulk/pbs-staging/vps_externe_01"
+    sentinel_zfs: "etc/passwd"
     sentinel_projects: "etc/nginx"
+    projects_paths:
+      - "etc/nginx"
+      - "etc/letsencrypt"
+      - "etc/wireguard"
+      - "var/www"
+    projects_excludes:
+      - "*/SAUVEGARDES_1MOIS"
     types:
       full_img:
+        enabled: false
+        interval_days: 30
+        max_age_days: 35
+      zfs_sync:
         enabled: true
-        interval_days: 5
-      full_tar:
-        enabled: true
-        interval_days: 3
+        interval_days: 1
+        max_age_days: 7
       projects:
         enabled: true
         interval_days: 1
+        max_age_days: 7
 
 # ---------------------------------------------------------------------------- #
 #                                    FIN                                       #

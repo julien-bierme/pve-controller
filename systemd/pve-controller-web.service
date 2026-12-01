@@ -18,7 +18,7 @@ RestartSec=3
 
 # Durcissement Sandbox systemd
 UMask=0077
-NoNewPrivileges=true
+NoNewPrivileges=false
 ProtectSystem=strict
 ReadWritePaths=/home/ansible/pve-controller/state /home/ansible/.ansible /tmp
 ProtectKernelTunables=true
@@ -27,7 +27,7 @@ ProtectControlGroups=true
 ProtectKernelLogs=true
 ProtectClock=true
 PrivateDevices=true
-RestrictSUIDSGID=true
+RestrictSUIDSGID=false
 LockPersonality=true
 RestrictRealtime=true
 RestrictNamespaces=true
