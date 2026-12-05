@@ -17,6 +17,9 @@ inventory/group_vars/all/web_guests.yml
 inventory/group_vars/all/ceph.yml
 inventory/group_vars/all/external_backups.yml
 
+# Image 
+demo/favicon.png
+
 # Certificats, cles privees et cache Python/Ansible
 *.key
 *.pem
