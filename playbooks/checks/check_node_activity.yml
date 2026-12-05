@@ -18,10 +18,14 @@
       zpool status 2>/dev/null \
         | grep -Eq "scan: (scrub|resilver) in progress" && ZFS_BUSY="true"
 
-      # Verification d'operations d'admin ou SSH humain dans tous les CT locaux actifs
+      # Verification d'operations d'admin ou SSH humain dans les CT hors Sonde 7
+      MONITORED_CTS=" {{ web_guests_report | default([]) | map(attribute='vmid') | join(' ') }} "
       CT_ADMIN_LIST="[]"
       for CT_ID in $(pct list 2>/dev/null | awk 'NR>1 && $2=="running" {print $1}')
       do
+        case "$MONITORED_CTS" in
+          *" $CT_ID "*) continue ;;
+        esac
         CT_SSH=$(pct exec "$CT_ID" -- who 2>/dev/null | awk '$1 != "ansible"' | wc -l)
         CT_PR=$(pct exec "$CT_ID" -- ps -eo comm= 2>/dev/null \
           | grep -E '^(apt|apt-get|dpkg|yunohost|tar|gzip|zstd|rsync|borg|restic|mysqldump)$' \

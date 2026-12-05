@@ -30,6 +30,10 @@
         --output-format json 2>/dev/null)
       [ -z "$CFG_JOBS" ] && CFG_JOBS="[]"
 
+      VMS_JSON=$(pvesh get /cluster/resources --type vm \
+        --output-format json 2>/dev/null)
+      [ -z "$VMS_JSON" ] && VMS_JSON="[]"
+
       NODE_RESULTS=$(echo "{{
         per_node_repl.results | default([])
         | map(attribute='stdout')
@@ -41,6 +45,7 @@
       jq -n \
         --argjson cfg "$CFG_JOBS" \
         --argjson nodes "$NODE_RESULTS" \
+        --argjson vms "$VMS_JSON" \
         '
         ([ $nodes[].jobs[] ]) as $st
         | ([ $st[] | select(.pid != null) ]) as $running_jobs
@@ -78,7 +83,12 @@
               | {
                   id: $c.id,
                   guest: $c.guest,
-                  source: ($s.source // $c.source // "pve1"),
+                  source: (
+                    $s.source
+                    // $c.source
+                    // ([ $vms[] | select((.vmid | tostring) == ($c.guest | tostring)) | .node ][0])
+                    // (if $c.target == "pve1" then "pve2" else "pve1" end)
+                  ),
                   target: $c.target,
                   schedule: ($c.schedule // "*/15"),
                   disable: ($c.disable // 0),

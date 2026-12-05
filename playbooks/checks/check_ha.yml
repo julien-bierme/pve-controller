@@ -30,8 +30,8 @@
         | ([ $status[] | select((.id=="lrm_pve1") or (.type=="lrm" and .node=="pve1")) ][0] // {}) as $lrm1
         | ([ $status[] | select((.id=="lrm_pve2") or (.type=="lrm" and .node=="pve2")) ][0] // {}) as $lrm2
         | ($master.state // $master.status // "unknown") as $crm_raw
-        | ($lrm1.state // $lrm1.status // "offline") as $lrm1_raw
-        | ($lrm2.state // $lrm2.status // "offline") as $lrm2_raw
+        | ([ $lrm1.state, $lrm1.status ] | map(select(. != null and . != "")) | join(" ") | if length == 0 then "offline" else . end) as $lrm1_raw
+        | ([ $lrm2.state, $lrm2.status ] | map(select(. != null and . != "")) | join(" ") | if length == 0 then "offline" else . end) as $lrm2_raw
         | (
             [
               $res[]

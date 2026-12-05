@@ -29,5 +29,5 @@ monitored_web_guests:
         - "borg"
         - "restic"
         - "mysqldump"
-      ignore_nginx_patterns: "(/status\\.php|/cron\\.php|favicon\\.ico)"
+      ignore_nginx_patterns: "(/index\\.php/204|/status\\.php|/cron\\.php|favicon\\.ico|/robots\\.txt)"
       custom_busy_cmd: ""

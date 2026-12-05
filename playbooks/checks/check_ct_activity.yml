@@ -1,7 +1,34 @@
+#
+# Auteur       : Julien Bierme
+# Fichier      : check_ct_activity.yml
+# Description  : Sonde 7 d'activite applicative des CT LXC et VM QEMU Web.
+#
+################################################################################
+
+# ------------------------------------ #
+#    DEBUT      check_ct_activity.yml  #
+# ------------------------------------ #
+
 ---
 - name: "Sonde 7 - Initialisation de la liste des rapports CT/VM Web"
   ansible.builtin.set_fact:
     web_guests_report: []
+
+- name: "Sonde 7 - Calcul du delai depuis la derniere action controleur"
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      TS_FILE="{{ controller_action_ts_file | default('/home/ansible/pve-controller/state/last_action_epoch') }}"
+      NOW_EPOCH=$(date +%s)
+      LAST_ACTION=0
+      if [ -f "$TS_FILE" ]
+      then
+        LAST_ACTION=$(cat "$TS_FILE" 2>/dev/null)
+        [ -z "$LAST_ACTION" ] && LAST_ACTION=0
+      fi
+      echo $((NOW_EPOCH - LAST_ACTION))
+  register: raw_since_action
+  changed_when: false
 
 - name: "Sonde 7 - Inspection generique de chaque invite Web via delegate_to"
   ansible.builtin.shell:
@@ -17,6 +44,12 @@
       AUTO_STOP="{{ item.auto_stop_when_idle | default(true) | lower }}"
       MIN_UP="{{ item.min_uptime_sec | default(900) }}"
 
+      LABEL="CT"
+      if [ "$G_TYPE" = "qemu" ]
+      then
+        LABEL="VM"
+      fi
+
       CHK_SSH="{{ item.checks.check_ssh_sessions | default(true) | lower }}"
       CHK_NGINX="{{ item.checks.check_nginx_recent_sec | default(0) }}"
       CHK_KBPS="{{ item.checks.check_net_kbps_threshold | default(0) }}"
@@ -25,7 +58,8 @@
       EST_PORTS="{{ item.checks.check_established_ports | default([]) | join(' ') }}"
       CUSTOM_CMD="{{ item.checks.custom_busy_cmd | default('') }}"
 
-      SINCE_ACT="{{ activity_report.seconds_since_last_action | default(9999) }}"
+      SINCE_ACT="{{ raw_since_action.stdout | default(9999) | trim }}"
+      [ -z "$SINCE_ACT" ] && SINCE_ACT=9999
 
       GUESTS_JSON=$(echo "{{ guests_report.guests | default([]) | to_json | b64encode }}" | base64 -d)
       REACH_JSON=$(echo "{{ reachability_report.nodes | default({}) | to_json | b64encode }}" | base64 -d)
@@ -43,8 +77,15 @@
 
       if [ "$NODE_ONLINE" != "true" ] || [ "$G_STATUS" != "running" ]
       then
-        REASON="CT eteint"
-        [ "$NODE_ONLINE" != "true" ] && REASON="Noeud porteur ($CURR_NODE) eteint"
+        REASON="$LABEL eteint"
+        if [ "$G_TYPE" = "qemu" ]
+        then
+          REASON="VM eteinte"
+        fi
+        if [ "$NODE_ONLINE" != "true" ]
+        then
+          REASON="Noeud porteur ($CURR_NODE) eteint"
+        fi
         jq -n \
           --argjson vmid "$VMID" \
           --arg name "$NAME" \
@@ -80,34 +121,48 @@
         exit 0
       fi
 
-      WEB_READY="false"
-      pct exec "$VMID" -- ss -tlnH 2>/dev/null | awk '{print $4}' | grep -Eq ":$WEB_PORT$" && WEB_READY="true"
-
-      run_in_guest()
+      # @description Execute une commande Bash dans un CT LXC ou une VM QEMU.
+      # @arg $1 string Commande Bash a executer dans l'invite.
+      # @stdout Sortie standard de la commande executee.
+      # @exitcode 0 Si la commande reussit, code retour de l'invite sinon.
+      # @example FN_RUN_IN_GUEST "ss -tlnH"
+      FN_RUN_IN_GUEST()
       {
-        pct exec "$VMID" -- bash -c "$1" 2>/dev/null
+        if [ "$G_TYPE" = "qemu" ]
+        then
+          RESP=$(qm guest exec "$VMID" -- bash -c "$1" 2>/dev/null) || return 1
+          printf '%s' "$RESP" | jq -j '.["out-data"] // ""'
+          RC=$(printf '%s' "$RESP" | jq -r '.exitcode // 1' 2>/dev/null)
+          [ -z "$RC" ] && RC=1
+          return $RC
+        else
+          pct exec "$VMID" -- bash -c "$1" 2>/dev/null
+        fi
       }
 
-      UPTIME_S=$(run_in_guest "awk '{print int(\$1)}' /proc/uptime")
+      WEB_READY="false"
+      FN_RUN_IN_GUEST "ss -tlnH" | awk '{print $4}' | grep -Eq ":$WEB_PORT$" && WEB_READY="true"
+
+      UPTIME_S=$(FN_RUN_IN_GUEST "awk '{print int(\$1)}' /proc/uptime")
       [ -z "$UPTIME_S" ] && UPTIME_S=0
 
       SSH_CNT=0
       if [ "$CHK_SSH" = "true" ]
       then
-        SSH_CNT=$(run_in_guest "who | awk '\$1 != "ansible"' | wc -l")
+        SSH_CNT=$(FN_RUN_IN_GUEST "who | awk '\$1 != \"ansible\"' | wc -l")
         [ -z "$SSH_CNT" ] && SSH_CNT=0
       fi
 
       BUSY_PROCS=""
       if [ -n "$ADMIN_PROCS" ]
       then
-        BUSY_PROCS=$(run_in_guest "ps -eo comm= | grep -E '^($ADMIN_PROCS)$' | sort -u | tr '\n' ',' | sed 's/,$//'")
+        BUSY_PROCS=$(FN_RUN_IN_GUEST "ps -eo comm= | grep -E '^($ADMIN_PROCS)$' | sort -u | tr '\n' ',' | sed 's/,$//'")
       fi
 
       NET_KBPS=0
       if [ "$CHK_KBPS" -gt 0 ] 2>/dev/null
       then
-        NET_KBPS=$(run_in_guest "
+        NET_KBPS=$(FN_RUN_IN_GUEST "
           B1=\$(awk 'NR>2 && \$1 !~ /lo:/ {s+=\$2+\$10} END {print s+0}' /proc/net/dev)
           sleep 2
           B2=\$(awk 'NR>2 && \$1 !~ /lo:/ {s+=\$2+\$10} END {print s+0}' /proc/net/dev)
@@ -119,21 +174,57 @@
       NGX_RECENT=0
       if [ "$CHK_NGINX" -gt 0 ] 2>/dev/null
       then
-        NGX_RECENT=$(run_in_guest "
+        NGX_RAW=$(FN_RUN_IN_GUEST "
           NOW=\$(date +%s)
-          CNT=0
           for F in /var/log/nginx/*access.log
           do
             [ -f \"\$F\" ] || continue
             MTIME=\$(stat -c %Y \"\$F\" 2>/dev/null || echo 0)
             if [ \$((NOW - MTIME)) -le $CHK_NGINX ]
             then
-              LINES=\$(tail -n 30 \"\$F\" | grep -Ev '$IGNORE_NGX' | wc -l)
-              [ \"\$LINES\" -gt 0 ] && CNT=\$((CNT + 1))
+              tail -n 100 \"\$F\"
             fi
           done
-          echo \$CNT
         ")
+        if [ -n "$NGX_RAW" ]
+        then
+          # Filtrage par horodatage reel et exclusion des scans/erreurs cote hote PVE
+          NGX_RECENT=$(printf '%s\n' "$NGX_RAW" | python3 - "$CHK_NGINX" "$IGNORE_NGX" << 'PYEOF'
+      import re, sys, time
+      from datetime import datetime
+
+      sys.stdin.reconfigure(errors="replace")
+      WIN = int(sys.argv[1])
+      IGN_PAT = sys.argv[2]
+      IGN_RE = re.compile(IGN_PAT) if IGN_PAT and IGN_PAT != "__NONE__" else None
+      LINE_RE = re.compile(r'^(\S+)\s+\S+\s+\S+\s+\[([^\]]+)\]\s+"([^"]*)"\s+(\d{3})\b')
+      IGNORE_CODES = {400, 403, 404, 405, 408, 414, 444, 499}
+      NOW = time.time()
+      CNT = 0
+
+      for LINE in sys.stdin:
+        MATCH = LINE_RE.match(LINE)
+        if not MATCH:
+          continue
+        IP, TS_STR, _REQ, CODE_STR = MATCH.groups()
+        if IP in ("127.0.0.1", "::1"):
+          continue
+        if int(CODE_STR) in IGNORE_CODES:
+          continue
+        try:
+          DT = datetime.strptime(TS_STR, "%d/%b/%Y:%H:%M:%S %z")
+        except ValueError:
+          continue
+        if (NOW - DT.timestamp()) > WIN:
+          continue
+        if IGN_RE and IGN_RE.search(LINE):
+          continue
+        CNT += 1
+
+      print(CNT)
+      PYEOF
+          )
+        fi
         [ -z "$NGX_RECENT" ] && NGX_RECENT=0
       fi
 
@@ -142,15 +233,16 @@
       then
         for P in $EST_PORTS
         do
-          C=$(run_in_guest "ss -tn state established '( sport = :$P )' | tail -n +2 | wc -l")
-          PORT_CONNS=$((PORT_CONNS + ${C:-0}))
+          C=$(FN_RUN_IN_GUEST "ss -tn state established '( sport = :$P )' | tail -n +2 | wc -l")
+          [ -z "$C" ] && C=0
+          PORT_CONNS=$((PORT_CONNS + C))
         done
       fi
 
       CUSTOM_BUSY=0
       if [ -n "$CUSTOM_CMD" ]
       then
-        run_in_guest "$CUSTOM_CMD" && CUSTOM_BUSY=1
+        FN_RUN_IN_GUEST "$CUSTOM_CMD" >/dev/null && CUSTOM_BUSY=1
       fi
 
       jq -n \
@@ -158,6 +250,7 @@
         --arg name "$NAME" \
         --arg desc "$DESC" \
         --arg type "$G_TYPE" \
+        --arg label "$LABEL" \
         --arg ip "$G_IP" \
         --arg url "$WEB_URL" \
         --argjson port "$WEB_PORT" \
@@ -179,13 +272,13 @@
         --argjson since_act "$SINCE_ACT" \
         '
         [
-          (if $ssh > 0 then ($ssh|tostring) + " session(s) SSH dans le CT" else empty end),
+          (if $ssh > 0 then ($ssh|tostring) + " session(s) SSH (" + $label + ")" else empty end),
           (if ($procs | length) > 0 then "Op. admin en cours (" + $procs + ")" else empty end),
           (if ($max_kbps > 0 and $kbps >= $max_kbps) then "Trafic reseau/Syncthing actif (" + ($kbps|tostring) + " KB/s >= " + ($max_kbps|tostring) + " KB/s)" else empty end),
           (if ($ngx_win > 0 and $ngx > 0) then "Activite Web Nginx recente (< " + ($ngx_win|tostring) + "s)" else empty end),
           (if $pconns > 0 then ($pconns|tostring) + " connexion(s) active(s)" else empty end),
           (if $cbusy > 0 then "Sonde personnalisee active" else empty end),
-          (if $up < $min_up then "Uptime CT recent (" + ($up|tostring) + "s < " + ($min_up|tostring) + "s)" else empty end),
+          (if $up < $min_up then "Uptime " + $label + " recent (" + ($up|tostring) + "s < " + ($min_up|tostring) + "s)" else empty end),
           (if $since_act < $min_up then "Action controleur recente (" + ($since_act|tostring) + "s < " + ($min_up|tostring) + "s)" else empty end)
         ] as $blk
         | {
@@ -253,3 +346,7 @@
         | map('from_json')
         | list
       }}
+
+# ---------------------------------------------------------------------------- #
+#                                    FIN                                       #
+# ---------------------------------------------------------------------------- #
