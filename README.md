@@ -6,7 +6,7 @@ Orchestrateur léger (Ansible, Bash, Python WSGI, Nginx) destiné à piloter un 
 
 Ci-dessous le lien d'une démo de l'interface simulé : 
 
-[**Lien de la Demo simulé**](https://julienbm.gitlab.io/projet-personnel-proxmox-ve-interface-multi-mode-de-gestion-energetique-et-ha/)
+[**Lien de la Demo simulé**](https://link.infini.fr/pve-demo)
 
 Reproduction statique fidèle de la console Raspberry Pi — aucune infrastructure réelle reliée.
 Les tests et journaux de logs sont largement simplifiés par rapport à la production.

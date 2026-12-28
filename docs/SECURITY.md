@@ -55,7 +55,7 @@ server {
 
     # Adapter aux sous-reseaux admin / VPN autorises
     allow 127.0.0.1;
-    allow 192.168.10.0/24;
+    allow 198.18.10.0/24;
     deny all;
 
     client_max_body_size 16k;
@@ -153,9 +153,9 @@ PubkeyAcceptedAlgorithms ssh-ed25519,sk-ssh-ed25519@openssh.com,rsa-sha2-512,rsa
 **Exception requise sur les nœuds Proxmox (`pve1`, `pve2`)** : les migrations (`pct`/`qm migrate`) et `pvesr` utilisent SSH en tant que `root` par clé entre nœuds. Sur les PVE uniquement, adapter `AllowUsers` et ajouter le bloc `Match` en fin de fichier :
 
 ```sshconfig
-AllowUsers admin ansible root@192.168.10.1 root@192.168.10.2
+AllowUsers admin ansible root@198.18.10.1 root@198.18.10.2
 
-Match Address 192.168.10.1,192.168.10.2
+Match Address 198.18.10.1,198.18.10.2
     PermitRootLogin prohibit-password
     AllowTcpForwarding local
 ```

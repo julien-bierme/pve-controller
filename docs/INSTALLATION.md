@@ -2,7 +2,7 @@
 
 [← Modes & Ceph](MODES.md) | [Sécurité →](SECURITY.md)
 
-Les exemples utilisent les adresses fictives suivantes : `pve1` (`192.168.10.1`), `pve2` (`192.168.10.2`), contrôleur (`192.168.10.254`).
+Les exemples utilisent les adresses fictives suivantes : `pve1` (`198.18.10.1`), `pve2` (`198.18.10.2`), contrôleur (`198.18.10.254`).
 
 ## 1. Prérequis sur les nœuds Proxmox (`pve1` et `pve2`)
 
@@ -59,8 +59,8 @@ sudo -u ansible ssh-keygen -t ed25519 -f /home/ansible/.ssh/id_ed25519 -N ""
 Copier `/home/ansible/.ssh/id_ed25519.pub` dans `/home/ansible/.ssh/authorized_keys` (droits `600`) sur `pve1` et `pve2`, puis vérifier l'accès sans mot de passe :
 
 ```bash
-sudo -u ansible ssh ansible@192.168.10.1 "sudo pveversion"
-sudo -u ansible ssh ansible@192.168.10.2 "sudo pveversion"
+sudo -u ansible ssh ansible@198.18.10.1 "sudo pveversion"
+sudo -u ansible ssh ansible@198.18.10.2 "sudo pveversion"
 ```
 
 ### B. Raccordement du QDevice (3e vote Quorum)
@@ -68,7 +68,7 @@ sudo -u ansible ssh ansible@192.168.10.2 "sudo pveversion"
 Depuis `pve1` (en `root`, avec accès SSH temporaire vers le contrôleur pour l'échange de certificat `qnetd`) :
 
 ```bash
-pvecm qdevice setup 192.168.10.254
+pvecm qdevice setup 198.18.10.254
 pvecm status
 ```
 

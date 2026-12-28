@@ -9,7 +9,7 @@
                            | HTTPS (TLS 1.2/1.3 + Allowlist IP + Cookie HMAC)
                            v
 +------------------------------------------------------------------+
-| Hote Controleur (ex: Raspberry Pi - 192.168.10.254)              |
+| Hote Controleur (ex: Raspberry Pi - 198.18.10.254)              |
 |  - Nginx (443)  ---> web_controller.py (127.0.0.1:8080, WSGI)    |
 |  - corosync-qnetd (TCP 5403 : 3e vote Quorum Proxmox)            |
 |  - Timers systemd : probe_cluster.bash, eco_idle_watcher.bash,   |
@@ -20,7 +20,7 @@
           +-----------------------------+
           v                             v
 +-----------------------+     +-----------------------+
-| pve1 (192.168.10.1)   |     | pve2 (192.168.10.2)   |
+| pve1 (198.18.10.1)   |     | pve2 (198.18.10.2)   |
 |  - ZFS local          |<--->|  - ZFS local          |
 |  - Ceph MON/MGR/OSD   |     |  - Ceph MON/MGR/OSD   |
 |    (optionnel)        |     |    (optionnel)        |
