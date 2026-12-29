@@ -1,7 +1,7 @@
 #
 # Auteur       : Julien Bierme
 # Fichier      : task_external_backups.yml
-# Description  : Execute, teste et enregistre les backups ZFS, Projets directs et IMG.
+# Description  : Orchestre les backups externes via delegate_to (zero sudo SSH).
 #
 ################################################################################
 
@@ -17,582 +17,58 @@
     fail_msg: "Noeud stockage BULK {{ external_backups_storage_node }} hors ligne."
   when: external_backups_enabled | default(false) | bool
 
-- name: "ExtBackup - Lecture etat precedent state/external_backups_status.json"
+- name: "ExtBackup - Horodatage unique du cycle de sauvegarde externe"
   ansible.builtin.shell:
     executable: /bin/bash
     cmd: |
-      STAT_FILE="{{ controller_base_dir }}/state/external_backups_status.json"
-      if [ -s "$STAT_FILE" ] && jq -e . "$STAT_FILE" >/dev/null 2>&1
-      then
-        cat "$STAT_FILE"
-      else
-        echo '{"machines":{}}'
-      fi
-  register: ext_bkp_prev_raw
+      printf '%s|%s|%s\n' "$(date +%s)" "$(date +"%Y%m%d-%H%M")" "$(date -Iseconds)"
+  register: ext_bkp_time_raw
   changed_when: false
   when: external_backups_enabled | default(false) | bool
 
-- name: "ExtBackup - Execution ZFS rsync, Projets directs et IMG par cible"
-  ansible.builtin.shell:
-    executable: /bin/bash
-    cmd: |
-      set -o pipefail
-      TARGET_ID="{{ item.id }}"
-      TARGET_NAME="{{ item.name }}"
-      METHOD="{{ item.method }}"
-      PVE_IP="{{ hostvars[external_backups_storage_node].ansible_host }}"
-      PVE_USER="{{ hostvars[external_backups_storage_node].ansible_user | default('ansible') }}"
-      PVE_KEY="{{ hostvars[external_backups_storage_node].ansible_ssh_private_key_file | default('') }}"
-      BASE_DIR="{{ external_backups_base_dir }}"
-      CHOWN_CONF="{{ external_backups_chown | default('auto') }}"
-      DIR_TOTAL="$BASE_DIR/{{ item.dest_dir_total }}"
-      DIR_PROJ="$BASE_DIR/{{ item.dest_dir_projects }}"
-      ZFS_DS="{{ item.zfs_dataset }}"
-      RET_IMG="{{ external_backups_img_retention_days | default(35) }}"
-      RET_SNAP="{{ external_backups_zfs_snap_retention_days | default(30) }}"
-      FORCE_RUN="{{ force_external_backups | default(false) | lower }}"
-      SSH_KEY_PVE="{{ external_backups_ssh_key_on_pve }}"
-      REM_HOST="{{ item.ssh_host | default('') }}"
-      REM_PORT="{{ item.ssh_port | default(22) }}"
-      REM_USER="{{ item.ssh_user | default('bkp-pull') }}"
-      SENT_ZFS="{{ item.sentinel_zfs | default('etc/passwd') }}"
-      SENT_PROJ="{{ item.sentinel_projects | default('') }}"
-      PROJ_PATHS_STR="{{ (item.projects_paths | default([])) | join('|') }}"
-      PROJ_EXCL_STR="{{ (item.projects_excludes | default([])) | join('|') }}"
-      SSH_OPTS="-o BatchMode=yes -o ConnectTimeout=20 -o ServerAliveInterval=30 -o ServerAliveCountMax=3"
-      if [ -n "$PVE_KEY" ]
-      then
-        SSH_OPTS="$SSH_OPTS -i $PVE_KEY"
-      fi
-      NOW_EPOCH=$(date +%s)
-      STAMP=$(date +"%Y%m%d-%H%M")
-      NOW_ISO=$(date -Iseconds)
-      PREV_JSON=$(echo "{{ (ext_bkp_prev_raw.stdout | default('{\"machines\":{}}')) | b64encode }}" | base64 -d)
-
-      # @description Verifie l'integrite d'une image brute img.gz et applique chown.
-      # @arg $1 string Dossier de destination sur pve1.
-      # @arg $2 string Prefixe du fichier.
-      # @arg $3 int Retention en jours.
-      # @stdout OK:<size_mb>:<fichier> ou ERR:<message>.
-      # @exitcode 0 Si valide, 1 sinon.
-      FN_VERIFY_IMG()
-      {
-        DEST_D="$1"
-        PREFIX="$2"
-        RET_D="$3"
-        TMP_F="$DEST_D/.$PREFIX-$STAMP.img.gz.tmp"
-        FIN_F="$DEST_D/$PREFIX-$STAMP.img.gz"
-
-        Q_DEST=$(printf '%q' "$DEST_D")
-        Q_TMP=$(printf '%q' "$TMP_F")
-        Q_FIN=$(printf '%q' "$FIN_F")
-        Q_PREF=$(printf '%q' "$PREFIX")
-        Q_RET=$(printf '%q' "$RET_D")
-        Q_OWN=$(printf '%q' "$CHOWN_CONF")
-        Q_BASE=$(printf '%q' "$BASE_DIR")
-
-        ssh $SSH_OPTS "$PVE_USER@$PVE_IP" \
-          "sudo bash -s -- $Q_DEST $Q_TMP $Q_FIN $Q_PREF $Q_RET $Q_OWN $Q_BASE" << 'REMOTE_IMG'
-          DEST_D="$1"
-          TMP_F="$2"
-          FIN_F="$3"
-          PREFIX="$4"
-          RET_D="$5"
-          OWN_CONF="$6"
-          BASE_REF="$7"
-
-          if [ ! -s "$TMP_F" ]
-          then
-            rm -f "$TMP_F"
-            echo "ERR:Fichier image vide apres transfert"
-            exit 1
-          fi
-
-          if command -v pigz >/dev/null 2>&1
-          then
-            TEST_CMD="pigz -t"
-          else
-            TEST_CMD="gzip -t"
-          fi
-
-          if ! $TEST_CMD "$TMP_F" 2>/dev/null
-          then
-            rm -f "$TMP_F"
-            echo "ERR:Echec controle gzip/pigz (flux corrompu)"
-            exit 1
-          fi
-
-          HDR_F="/tmp/bkp_hdr_$$.img"
-          zcat "$TMP_F" 2>/dev/null | dd bs=1M count=2 status=none > "$HDR_F"
-          if ! sfdisk -d "$HDR_F" >/dev/null 2>&1
-          then
-            rm -f "$HDR_F" "$TMP_F"
-            echo "ERR:Table de partitions invalide dans img.gz"
-            exit 1
-          fi
-          rm -f "$HDR_F"
-
-          chmod 640 "$TMP_F"
-          mv -f "$TMP_F" "$FIN_F"
-          (cd "$DEST_D" && sha256sum "$(basename "$FIN_F")" > "$(basename "$FIN_F").sha256")
-          if ! (cd "$DEST_D" && sha256sum -c "$(basename "$FIN_F").sha256" >/dev/null 2>&1)
-          then
-            echo "ERR:Echec verification sha256sum"
-            exit 1
-          fi
-
-          OWN_PAIR=""
-          if [ "$OWN_CONF" = "auto" ]
-          then
-            OWN_PAIR=$(stat -c '%u:%g' "$BASE_REF" 2>/dev/null)
-          elif [ -n "$OWN_CONF" ] && [ "$OWN_CONF" != "none" ]
-          then
-            OWN_PAIR="$OWN_CONF"
-          fi
-          if echo "$OWN_PAIR" | grep -qE '^[0-9]+:[0-9]+$'
-          then
-            chown -h "$OWN_PAIR" "$FIN_F" "$FIN_F.sha256" 2>/dev/null || true
-          fi
-
-          KEEP_NAME=$(basename "$FIN_F")
-          find "$DEST_D" -maxdepth 1 -type f -name "$PREFIX-*.img.gz" \
-            -mtime +"$RET_D" ! -name "$KEEP_NAME" \
-            -exec rm -f {} {}.sha256 \;
-
-          SIZE_MB=$(du -m "$FIN_F" | awk '{print $1}')
-          echo "OK:$SIZE_MB:$(basename "$FIN_F")"
-      REMOTE_IMG
-      }
-
-      # @description Cree un snapshot ZFS, verifie la sentinelle et purge > retention.
-      # @arg Aucun.
-      # @stdout OK:<size_mb>:<snapshot>:<nb_snaps> ou ERR:<message>.
-      # @exitcode 0 Si sain, 1 sinon.
-      FN_SNAP_AND_VERIFY_ZFS()
-      {
-        Q_DS=$(printf '%q' "$ZFS_DS")
-        Q_ST=$(printf '%q' "$STAMP")
-        Q_SN=$(printf '%q' "$SENT_ZFS")
-        Q_RT=$(printf '%q' "$RET_SNAP")
-
-        ssh $SSH_OPTS "$PVE_USER@$PVE_IP" \
-          "sudo bash -s -- $Q_DS $Q_ST $Q_SN $Q_RT" << 'REMOTE_ZFS'
-          ZFS_DS="$1"
-          STAMP="$2"
-          SENT_ZFS="$3"
-          RET_SNAP="$4"
-          POOL_NAME=$(echo "$ZFS_DS" | cut -d/ -f1)
-          SNAP_NAME="$ZFS_DS@bkp-$STAMP"
-          MNT_DIR=$(zfs get -H -o value mountpoint "$ZFS_DS" 2>/dev/null)
-
-          if [ -z "$MNT_DIR" ] || [ ! -d "$MNT_DIR" ]
-          then
-            echo "ERR:Dataset ZFS introuvable ($ZFS_DS)"
-            exit 1
-          fi
-
-          if ! zpool status -x "$POOL_NAME" 2>/dev/null | grep -q "is healthy"
-          then
-            echo "ERR:Pool ZFS $POOL_NAME non sain"
-            exit 1
-          fi
-
-          if ! zfs snapshot "$SNAP_NAME" 2>/dev/null
-          then
-            echo "ERR:Echec creation snapshot $SNAP_NAME"
-            exit 1
-          fi
-
-          SNAP_PATH="$MNT_DIR/.zfs/snapshot/bkp-$STAMP/$SENT_ZFS"
-          if [ -n "$SENT_ZFS" ] && [ ! -s "$SNAP_PATH" ]
-          then
-            zfs destroy "$SNAP_NAME" 2>/dev/null || true
-            echo "ERR:Sentinelle absente dans snapshot ($SENT_ZFS)"
-            exit 1
-          fi
-
-          NOW_S=$(date +%s)
-          MAX_AGE_S=$((RET_SNAP * 86400))
-          for LINE in $(zfs list -H -p -t snapshot -o name,creation "$ZFS_DS" 2>/dev/null | awk '{print $1"|"$2}')
-          do
-            S_NAME=$(echo "$LINE" | cut -d'|' -f1)
-            S_CR=$(echo "$LINE" | cut -d'|' -f2)
-            case "$S_NAME" in
-              *@bkp-*)
-                if [ "$S_NAME" != "$SNAP_NAME" ] && [ $((NOW_S - S_CR)) -gt "$MAX_AGE_S" ]
-                then
-                  zfs destroy "$S_NAME" 2>/dev/null || true
-                fi
-                ;;
-            esac
-          done
-
-          USED_BYTES=$(zfs get -Hpo value used "$ZFS_DS" 2>/dev/null || echo 0)
-          SIZE_MB=$((USED_BYTES / 1048576))
-          SNAP_CNT=$(zfs list -H -t snapshot -o name "$ZFS_DS" 2>/dev/null | grep -c '@bkp-')
-          echo "OK:$SIZE_MB:bkp-$STAMP:$SNAP_CNT"
-      REMOTE_ZFS
-      }
-
-      # @description Synchronise les dossiers projets en direct depuis la source + chown.
-      # @arg Aucun.
-      # @stdout OK:<size_mb>:sync-direct ou ERR:<message>.
-      # @exitcode 0 Si valide, 1 sinon.
-      FN_SYNC_PROJECTS_DIRECT()
-      {
-        Q_DEST=$(printf '%q' "$DIR_PROJ")
-        Q_SENT=$(printf '%q' "$SENT_PROJ")
-        Q_PATHS=$(printf '%q' "$PROJ_PATHS_STR")
-        Q_EXCL=$(printf '%q' "$PROJ_EXCL_STR")
-        Q_OWN=$(printf '%q' "$CHOWN_CONF")
-        Q_BASE=$(printf '%q' "$BASE_DIR")
-        Q_METH=$(printf '%q' "$METHOD")
-        Q_KEY=$(printf '%q' "$SSH_KEY_PVE")
-        Q_RUSER=$(printf '%q' "$REM_USER")
-        Q_RHOST=$(printf '%q' "$REM_HOST")
-        Q_RPORT=$(printf '%q' "$REM_PORT")
-
-        ssh $SSH_OPTS "$PVE_USER@$PVE_IP" "sudo mkdir -p $Q_DEST" >/dev/null 2>&1
-
-        if [ "$METHOD" = "local_push" ]
-        then
-          if ! sudo /usr/local/sbin/bkp-pull-stream.bash push_projects >/dev/null
-          then
-            echo "ERR:Echec push_projects direct depuis le controleur"
-            return 1
-          fi
-        fi
-
-        ssh $SSH_OPTS "$PVE_USER@$PVE_IP" \
-          "sudo bash -s -- $Q_DEST $Q_SENT $Q_PATHS $Q_EXCL $Q_OWN $Q_BASE $Q_METH $Q_KEY $Q_RUSER $Q_RHOST $Q_RPORT" << 'REMOTE_PROJ'
-          DEST_D="$1"
-          SENT_PROJ="$2"
-          PATHS_STR="$3"
-          EXCL_STR="$4"
-          OWN_CONF="$5"
-          BASE_REF="$6"
-          METHOD="$7"
-          SSH_KEY="$8"
-          REM_USER="$9"
-          REM_HOST="${10}"
-          REM_PORT="${11}"
-
-          mkdir -p "$DEST_D"
-
-          if [ "$METHOD" = "remote_pull" ]
-          then
-            if [ -z "$PATHS_STR" ]
-            then
-              echo "ERR:Aucun chemin projet configure dans projects_paths"
-              exit 1
-            fi
-
-            EXCL_ARGS=()
-            while IFS= read -r MOTIF
-            do
-              if [ -n "$MOTIF" ]
-              then
-                EXCL_ARGS+=("--exclude=$MOTIF")
-              fi
-            done < <(printf '%s\n' "$EXCL_STR" | tr '|' '\n')
-
-            CTL_SOCK="/tmp/bkp-proj-$$.sock"
-            SSH_CMD="ssh -i $SSH_KEY -p $REM_PORT -o BatchMode=yes -o ConnectTimeout=20 -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o StrictHostKeyChecking=accept-new -o ControlMaster=auto -o ControlPersist=30s -o ControlPath=$CTL_SOCK"
-            OK_CNT=0
-            LAST_ERR=""
-
-            while IFS= read -r REL
-            do
-              REL="${REL#/}"
-              if [ -z "$REL" ]
-              then
-                continue
-              fi
-
-              ERR_OUT=$(rsync -rltR --inplace --delete --delete-excluded \
-                --no-owner --no-group --no-perms --chmod=D750,F640 \
-                "${EXCL_ARGS[@]}" \
-                -e "$SSH_CMD" \
-                "$REM_USER@$REM_HOST:/$REL" "$DEST_D/" 2>&1 >/dev/null)
-              RC=$?
-
-              if [ "$RC" -eq 0 ] || [ "$RC" -eq 24 ]
-              then
-                OK_CNT=$((OK_CNT + 1))
-                continue
-              fi
-
-              # Ignore proprement un chemin optionnel absent sur la VM (ex: /etc/restic)
-              if [ "$RC" -eq 23 ] && echo "$ERR_OUT" | grep -q "No such file or directory"
-              then
-                continue
-              fi
-
-              LAST_ERR="Echec pull projets /$REL (rc=$RC)"
-              break
-            done < <(printf '%s\n' "$PATHS_STR" | tr '|' '\n')
-
-            ssh -S "$CTL_SOCK" -O exit "$REM_USER@$REM_HOST" >/dev/null 2>&1 || true
-            rm -f "$CTL_SOCK"
-
-            if [ -n "$LAST_ERR" ]
-            then
-              echo "ERR:$LAST_ERR"
-              exit 1
-            fi
-
-            if [ "$OK_CNT" -eq 0 ]
-            then
-              echo "ERR:Aucun chemin de projects_paths trouve sur $REM_HOST"
-              exit 1
-            fi
-          fi
-
-          if [ -n "$SENT_PROJ" ] && [ ! -e "$DEST_D/$SENT_PROJ" ]
-          then
-            echo "ERR:Sentinelle projets absente ($SENT_PROJ)"
-            exit 1
-          fi
-
-          NB_F=$(find "$DEST_D" -type f | head -n 1 | wc -l)
-          if [ "$NB_F" -lt 1 ]
-          then
-            echo "ERR:Dossier projets vide apres sync"
-            exit 1
-          fi
-
-          # Chown differentiel automatique (0 ecriture sur les fichiers deja conformes)
-          OWN_PAIR=""
-          if [ "$OWN_CONF" = "auto" ]
-          then
-            OWN_PAIR=$(stat -c '%u:%g' "$BASE_REF" 2>/dev/null)
-          elif [ -n "$OWN_CONF" ] && [ "$OWN_CONF" != "none" ]
-          then
-            OWN_PAIR="$OWN_CONF"
-          fi
-          if echo "$OWN_PAIR" | grep -qE '^[0-9]+:[0-9]+$'
-          then
-            OWN_U=$(echo "$OWN_PAIR" | cut -d: -f1)
-            OWN_G=$(echo "$OWN_PAIR" | cut -d: -f2)
-            find "$DEST_D" \( ! -uid "$OWN_U" -o ! -gid "$OWN_G" \) \
-              -exec chown -h "$OWN_U:$OWN_G" {} + 2>/dev/null || true
-          fi
-
-          SIZE_MB=$(du -sm "$DEST_D" | awk '{print $1}')
-          echo "OK:$SIZE_MB:sync-direct"
-      REMOTE_PROJ
-      }
-
-      RES_OBJ='{"name":"'"$TARGET_NAME"'","types":{}}'
-
-      for SPEC in \
-        "full_img|{{ item.types.full_img.enabled | default(false) | lower }}|{{ item.types.full_img.interval_days | default(28) }}|$DIR_TOTAL|$TARGET_ID-full|$RET_IMG" \
-        "zfs_sync|{{ item.types.zfs_sync.enabled | default(true) | lower }}|{{ item.types.zfs_sync.interval_days | default(1) }}||$ZFS_DS|$RET_SNAP" \
-        "projects|{{ item.types.projects.enabled | default(true) | lower }}|{{ item.types.projects.interval_days | default(1) }}|$DIR_PROJ|$TARGET_ID-projects|0"
-      do
-        IFS='|' read -r T_KEY T_EN T_INT T_DIR T_PREF T_RET <<< "$SPEC"
-        if [ "$T_EN" != "true" ]
-        then
-          continue
-        fi
-
-        PREV_T=$(echo "$PREV_JSON" | jq -c --arg m "$TARGET_ID" --arg t "$T_KEY" '.machines[$m].types[$t] // empty')
-        PREV_EPOCH=$(echo "$PREV_T" | jq -r '.epoch // 0' 2>/dev/null || echo 0)
-        PREV_STAT=$(echo "$PREV_T" | jq -r '.status // "NEVER"' 2>/dev/null || echo "NEVER")
-        AGE_SEC=$((NOW_EPOCH - PREV_EPOCH))
-        INT_SEC=$((T_INT * 86400 - 3600))
-
-        if [ "$FORCE_RUN" != "true" ] && [ "$PREV_STAT" = "OK" ] && [ "$AGE_SEC" -lt "$INT_SEC" ]
-        then
-          RES_OBJ=$(echo "$RES_OBJ" | jq --arg t "$T_KEY" --argjson p "$PREV_T" '.types[$t] = $p')
-          continue
-        fi
-
-        T_START=$(date +%s)
-
-        if [ "$T_KEY" = "zfs_sync" ]
-        then
-          SYNC_RC=0
-          if [ "$METHOD" = "local_push" ]
-          then
-            sudo /usr/local/sbin/bkp-pull-stream.bash push_rsync >/dev/null
-            SYNC_RC=$?
-          else
-            Q_KEY=$(printf '%q' "$SSH_KEY_PVE")
-            Q_RUSER=$(printf '%q' "$REM_USER")
-            Q_RHOST=$(printf '%q' "$REM_HOST")
-            Q_RPORT=$(printf '%q' "$REM_PORT")
-            Q_DS=$(printf '%q' "$ZFS_DS")
-            ssh $SSH_OPTS "$PVE_USER@$PVE_IP" \
-              "sudo bash -s -- $Q_KEY $Q_RUSER $Q_RHOST $Q_RPORT $Q_DS" << 'REMOTE_RSYNC'
-              MNT_DIR=$(zfs get -H -o value mountpoint "$5" 2>/dev/null)
-              if [ -z "$MNT_DIR" ] || [ ! -d "$MNT_DIR" ]
-              then
-                exit 2
-              fi
-              rsync -aAX --inplace --numeric-ids --delete --stats \
-                --exclude=/proc/* --exclude=/sys/* --exclude=/dev/* \
-                --exclude=/run/* --exclude=/tmp/* --exclude=/mnt/* \
-                --exclude=/media/* --exclude=/lost+found \
-                --exclude=/var/cache/apt/archives/* --exclude=/var/tmp/* \
-                --exclude=*/SAUVEGARDES_1MOIS \
-                -e "ssh -i $1 -p $4 -o BatchMode=yes -o ConnectTimeout=20 -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o StrictHostKeyChecking=accept-new" \
-                "$2@$3:/" "$MNT_DIR/" >/dev/null
-              RC=$?
-              if [ "$RC" -eq 0 ] || [ "$RC" -eq 24 ]
-              then
-                exit 0
-              fi
-              exit "$RC"
-      REMOTE_RSYNC
-            SYNC_RC=$?
-          fi
-
-          if [ "$SYNC_RC" -ne 0 ]
-          then
-            T_DUR=$(($(date +%s) - T_START))
-            RES_OBJ=$(echo "$RES_OBJ" | jq --arg t "$T_KEY" --arg ts "$NOW_ISO" \
-              --argjson ep "$NOW_EPOCH" --argjson dur "$T_DUR" \
-              --arg err "Echec rsync ZFS (rc=$SYNC_RC)" \
-              '.types[$t] = {status:"FAILED", verified:false, timestamp:$ts, epoch:$ep, duration_sec:$dur, size_mb:0, error:$err}')
-            continue
-          fi
-
-          VER_OUT=$(FN_SNAP_AND_VERIFY_ZFS)
-          VER_RC=$?
-          T_DUR=$(($(date +%s) - T_START))
-
-          if [ "$VER_RC" -eq 0 ] && echo "$VER_OUT" | grep -q "^OK:"
-          then
-            SZ=$(echo "$VER_OUT" | awk -F: '{print $2}')
-            SN=$(echo "$VER_OUT" | awk -F: '{print $3}')
-            SC=$(echo "$VER_OUT" | awk -F: '{print $4}')
-            RES_OBJ=$(echo "$RES_OBJ" | jq --arg t "$T_KEY" --arg ts "$NOW_ISO" \
-              --arg sn "$SN" --argjson ep "$NOW_EPOCH" --argjson dur "$T_DUR" \
-              --argjson sz "${SZ:-0}" --argjson sc "${SC:-0}" \
-              '.types[$t] = {status:"OK", verified:true, timestamp:$ts, epoch:$ep, duration_sec:$dur, size_mb:$sz, snapshot:$sn, snap_count:$sc, error:""}')
-          else
-            ERR_MSG=$(echo "$VER_OUT" | sed 's/^ERR://')
-            RES_OBJ=$(echo "$RES_OBJ" | jq --arg t "$T_KEY" --arg ts "$NOW_ISO" \
-              --arg err "$ERR_MSG" --argjson ep "$NOW_EPOCH" --argjson dur "$T_DUR" \
-              '.types[$t] = {status:"FAILED", verified:false, timestamp:$ts, epoch:$ep, duration_sec:$dur, size_mb:0, error:$err}')
-          fi
-          continue
-        fi
-
-        if [ "$T_KEY" = "projects" ]
-        then
-          VER_OUT=$(FN_SYNC_PROJECTS_DIRECT)
-          VER_RC=$?
-          T_DUR=$(($(date +%s) - T_START))
-
-          if [ "$VER_RC" -eq 0 ] && echo "$VER_OUT" | grep -q "^OK:"
-          then
-            SZ=$(echo "$VER_OUT" | awk -F: '{print $2}')
-            FN=$(echo "$VER_OUT" | awk -F: '{print $3}')
-            RES_OBJ=$(echo "$RES_OBJ" | jq --arg t "$T_KEY" --arg ts "$NOW_ISO" \
-              --arg fn "$FN" --argjson ep "$NOW_EPOCH" --argjson dur "$T_DUR" --argjson sz "${SZ:-0}" \
-              '.types[$t] = {status:"OK", verified:true, timestamp:$ts, epoch:$ep, duration_sec:$dur, size_mb:$sz, file:$fn, error:""}')
-          else
-            ERR_MSG=$(echo "$VER_OUT" | sed 's/^ERR://')
-            RES_OBJ=$(echo "$RES_OBJ" | jq --arg t "$T_KEY" --arg ts "$NOW_ISO" \
-              --arg err "$ERR_MSG" --argjson ep "$NOW_EPOCH" --argjson dur "$T_DUR" \
-              '.types[$t] = {status:"FAILED", verified:false, timestamp:$ts, epoch:$ep, duration_sec:$dur, size_mb:0, error:$err}')
-          fi
-          continue
-        fi
-
-        TMP_REMOTE="$T_DIR/.$T_PREF-$STAMP.img.gz.tmp"
-        Q_DIR=$(printf '%q' "$T_DIR")
-        Q_TMP=$(printf '%q' "$TMP_REMOTE")
-        ssh $SSH_OPTS "$PVE_USER@$PVE_IP" "sudo mkdir -p $Q_DIR" >/dev/null 2>&1
-
-        STREAM_RC=0
-        if [ "$METHOD" = "local_push" ]
-        then
-          sudo /usr/local/sbin/bkp-pull-stream.bash "$T_KEY" \
-            | ssh $SSH_OPTS "$PVE_USER@$PVE_IP" "sudo tee $Q_TMP >/dev/null"
-          STREAM_RC=$?
-        else
-          Q_KEY=$(printf '%q' "$SSH_KEY_PVE")
-          Q_RUSER=$(printf '%q' "$REM_USER")
-          Q_RHOST=$(printf '%q' "$REM_HOST")
-          Q_RPORT=$(printf '%q' "$REM_PORT")
-          Q_TKEY=$(printf '%q' "$T_KEY")
-          ssh $SSH_OPTS "$PVE_USER@$PVE_IP" \
-            "sudo bash -s -- $Q_KEY $Q_RUSER $Q_RHOST $Q_RPORT $Q_TKEY $Q_TMP" << 'REMOTE_PULL'
-            ssh -T -i "$1" -p "$4" -o BatchMode=yes -o ConnectTimeout=20 \
-              -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
-              -o StrictHostKeyChecking=accept-new "$2@$3" "$5" > "$6"
-      REMOTE_PULL
-          STREAM_RC=$?
-        fi
-
-        if [ "$STREAM_RC" -ne 0 ]
-        then
-          ssh $SSH_OPTS "$PVE_USER@$PVE_IP" "sudo rm -f $Q_TMP" >/dev/null 2>&1 || true
-          T_DUR=$(($(date +%s) - T_START))
-          RES_OBJ=$(echo "$RES_OBJ" | jq --arg t "$T_KEY" --arg ts "$NOW_ISO" \
-            --argjson ep "$NOW_EPOCH" --argjson dur "$T_DUR" \
-            --arg err "Echec flux SSH (rc=$STREAM_RC)" \
-            '.types[$t] = {status:"FAILED", verified:false, timestamp:$ts, epoch:$ep, duration_sec:$dur, size_mb:0, error:$err}')
-          continue
-        fi
-
-        VER_OUT=$(FN_VERIFY_IMG "$T_DIR" "$T_PREF" "$T_RET")
-        VER_RC=$?
-        T_DUR=$(($(date +%s) - T_START))
-
-        if [ "$VER_RC" -eq 0 ] && echo "$VER_OUT" | grep -q "^OK:"
-        then
-          SZ=$(echo "$VER_OUT" | awk -F: '{print $2}')
-          FN=$(echo "$VER_OUT" | awk -F: '{print $3}')
-          RES_OBJ=$(echo "$RES_OBJ" | jq --arg t "$T_KEY" --arg ts "$NOW_ISO" \
-            --arg fn "$FN" --argjson ep "$NOW_EPOCH" --argjson dur "$T_DUR" --argjson sz "${SZ:-0}" \
-            '.types[$t] = {status:"OK", verified:true, timestamp:$ts, epoch:$ep, duration_sec:$dur, size_mb:$sz, file:$fn, error:""}')
-        else
-          ERR_MSG=$(echo "$VER_OUT" | sed 's/^ERR://')
-          RES_OBJ=$(echo "$RES_OBJ" | jq --arg t "$T_KEY" --arg ts "$NOW_ISO" \
-            --arg err "$ERR_MSG" --argjson ep "$NOW_EPOCH" --argjson dur "$T_DUR" \
-            '.types[$t] = {status:"FAILED", verified:false, timestamp:$ts, epoch:$ep, duration_sec:$dur, size_mb:0, error:$err}')
-        fi
-      done
-
-      echo "EXTBKP_RES:$TARGET_ID:$(echo "$RES_OBJ" | jq -c . | base64 -w 0)"
-  loop: "{{ external_backups_targets | default([]) }}"
-  register: ext_bkp_runs
+- name: "ExtBackup - Lecture de l'etat precedent external_backups_status.json"
+  ansible.builtin.slurp:
+    src: "{{ controller_base_dir }}/state/external_backups_status.json"
+  register: ext_bkp_prev_slurp
+  failed_when: false
   when: external_backups_enabled | default(false) | bool
-  changed_when: true
+
+- name: "ExtBackup - Initialisation des variables de cycle"
+  ansible.builtin.set_fact:
+    ext_bkp_now_epoch: "{{ (ext_bkp_time_raw.stdout.split('|')[0]) | int }}"
+    ext_bkp_stamp: "{{ ext_bkp_time_raw.stdout.split('|')[1] }}"
+    ext_bkp_now_iso: "{{ ext_bkp_time_raw.stdout.split('|')[2] }}"
+    ext_bkp_prev_state: >-
+      {{
+        (ext_bkp_prev_slurp.content | b64decode | from_json)
+        if (ext_bkp_prev_slurp is defined
+            and ext_bkp_prev_slurp.content is defined
+            and (ext_bkp_prev_slurp.content | b64decode | trim) != '')
+        else {'machines': {}}
+      }}
+    ext_bkp_machines_out: {}
+  when: external_backups_enabled | default(false) | bool
+
+- name: "ExtBackup - Traitement sequentiel de chaque machine cible"
+  ansible.builtin.include_tasks: task_external_backups_target.yml
+  loop: "{{ external_backups_targets | default([]) }}"
+  loop_control:
+    loop_var: ext_target
+  when: external_backups_enabled | default(false) | bool
 
 - name: "ExtBackup - Ecriture atomique de state/external_backups_status.json"
-  ansible.builtin.shell:
-    executable: /bin/bash
-    cmd: |
-      STAT_FILE="{{ controller_base_dir }}/state/external_backups_status.json"
-      OUT_JSON='{"updated_at":"'"$(date -Iseconds)"'","machines":{}}'
-      LINES=$(echo "{{
-        ext_bkp_runs.results | default([])
-        | selectattr('stdout_lines', 'defined')
-        | map(attribute='stdout_lines')
-        | flatten
-        | select('match', '^EXTBKP_RES:')
-        | list | to_json | b64encode
-      }}" | base64 -d)
-
-      for ROW in $(echo "$LINES" | jq -r '.[]')
-      do
-        MID=$(echo "$ROW" | cut -d: -f2)
-        MOBJ=$(echo "$ROW" | cut -d: -f3 | base64 -d)
-        OUT_JSON=$(echo "$OUT_JSON" | jq --arg id "$MID" --argjson obj "$MOBJ" '.machines[$id] = $obj')
-      done
-
-      echo "$OUT_JSON" > "$STAT_FILE.tmp"
-      chmod 600 "$STAT_FILE.tmp"
-      mv -f "$STAT_FILE.tmp" "$STAT_FILE"
+  ansible.builtin.copy:
+    content: |
+      {{
+        {
+          'updated_at': ext_bkp_now_iso,
+          'machines': ext_bkp_machines_out
+        } | to_nice_json
+      }}
+    dest: "{{ controller_base_dir }}/state/external_backups_status.json"
+    mode: "0600"
   when: external_backups_enabled | default(false) | bool
-  changed_when: true
 
 # ---------------------------------------------------------------------------- #
 #                                    FIN                                       #
 # ---------------------------------------------------------------------------- #
-
