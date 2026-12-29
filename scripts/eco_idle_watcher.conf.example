@@ -1,12 +1,12 @@
 #
 # Auteur       : Julien Bierme
-# Fichier      : wake_node.conf
+# Fichier      : eco_idle_watcher.conf
 # Description  : Variables de configuration pour le script wake_node.bash 
 #
 ################################################################################
 
 # ------------------------------------ #
-#    DEBUT      wake_node.conf         #
+#    DEBUT   eco_idle_watcher.conf     #
 # ------------------------------------ #
 
 # Configuration du script eco_idle_watcher.bash

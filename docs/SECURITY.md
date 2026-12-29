@@ -13,7 +13,30 @@ L'accès au tableau de bord repose sur 4 couches cumulées (sans mot de passe à
    * Liste blanche stricte des actions, modes et noms de nœuds (aucune commande shell arbitraire).
    * `POST /api/action` exige `Content-Type: application/json` (bloque les CSRF par formulaire HTML, renvoie `415`) et limite le corps à 4096 octets (`413`).
    * Masquage de `/login` dans les journaux WSGI (`HANDLER_SANS_SECRET`) et `access_log off` côté Nginx pour qu'aucune clé ne soit écrite sur disque.
-4. **Sandboxing `systemd`** : `ProtectSystem=strict`, `NoNewPrivileges=true`, `PrivateDevices=true`, écriture limitée à `state/`, `~/.ansible/` et `/tmp` (score d'exposition `systemd-analyze security` < 2.5 SAFE).
+4. **Sandboxing `systemd`** : `ProtectSystem=strict`, `PrivateDevices=true`, `ProtectKernelTunables/Modules/Logs/Clock=true`, `RestrictNamespaces=true`, écriture limitée à `state/`, `~/.ansible/`, `/tmp` et `-/var/log/sudo-io`.
+   * *Note sur `NoNewPrivileges` :* `pve-eco-watcher.service` tourne avec `NoNewPrivileges=true` (il n'exécute que des playbooks Ansible distants via SSH). Sur `pve-controller-web.service` et `pve-daily-maintenance.service`, `NoNewPrivileges=false` et `RestrictSUIDSGID=false` sont requis dès lors que la maintenance locale appelle `sudo /usr/local/sbin/bkp-pull-stream.bash` ou un `become` local ; si vous n'utilisez pas `local_push`, vous pouvez passer ces deux paramètres à `true` (score `systemd-analyze security` < 2.5 SAFE).
+
+## Élévation de privilèges Zero-Trust (`sudo` + `ansible-vault`)
+
+Pour supprimer tout `NOPASSWD: ALL` sur les nœuds Proxmox sans perdre l'automatisation :
+
+* **Mots de passe `become` uniques par nœud :** chaque nœud possède son propre mot de passe aléatoire de 36 caractères chiffré dans `inventory/host_vars/<node>/vault.yml` (`ansible_become_password`).
+* **Clé Vault isolée :** `/etc/ansible/.vault_pass` (`ansible:ansible`, `chmod 0400`, hors Git) est référencé par `vault_password_file` dans `ansible.cfg`.
+* **Secrets applicatifs chiffrés :** `pve_api_token_secret` est stocké dans `inventory/group_vars/all/vault.yml` et déchiffré uniquement en mémoire lors de l'exécution Ansible.
+* **Durcissement `/etc/sudoers.d/ansible` (sur les nœuds Debian/Proxmox) :**
+  ```text
+  Defaults:ansible log_input, log_output
+  Defaults:ansible syslog=authpriv
+  Defaults:ansible timestamp_timeout=0
+  ansible ALL=(ALL:ALL) ALL
+  ```
+  * `timestamp_timeout=0` supprime la fenêtre de cache par défaut de 15 minutes après un playbook.
+  * `log_input, log_output` enregistre chaque session `sudo` dans `/var/log/sudo-io/` (rejouable avec `sudoreplay`).
+  * *Compatibilité `sudo-rs` (Ubuntu 25.10+ / 26.04) :* si une cible externe utilise `sudo-rs`, omettre `log_input, log_output` et `syslog=authpriv` (non supportés par `sudo-rs`, qui journalise nativement) et conserver `Defaults:ansible timestamp_timeout=0` + `ansible ALL=(ALL:ALL) ALL`.
+* **Moindre privilège sur les sauvegardes externes (`delegate_to`) :** `task_external_backups.yml` et `task_external_backups_target.yml` n'exécutent aucun `ssh ... "sudo bash"` brut. Les seules règles `NOPASSWD` unitaires autorisées sont strictement bornées :
+  * Contrôleur (`/etc/sudoers.d/02_ansible_bkp`) : uniquement les 4 modes exacts de `/usr/local/sbin/bkp-pull-stream.bash` (`projects`, `full_img`, `push_rsync`, `push_projects`).
+  * Nœud de stockage ZFS (`/etc/sudoers.d/02_ansible_bkp`) : uniquement `/usr/bin/rsync --server *` pour recevoir `local_push`.
+  * VM externe (`/etc/sudoers.d/bkp-pull`) : `Defaults:bkp-pull env_keep += "SSH_ORIGINAL_COMMAND"` + `/usr/local/sbin/bkp-pull-stream.bash` (lecture seule via `rrsync -ro /`).
 
 ## Configuration Nginx
 
@@ -74,7 +97,7 @@ server {
         limit_except GET { deny all; }
         limit_req zone=pve_login burst=3 nodelay;
         access_log off;
-        proxy_pass http://127.0.0.1:8080;
+        proxy_pass [http://127.0.0.1:8080](http://127.0.0.1:8080);
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-Proto https;
@@ -83,7 +106,7 @@ server {
     location = /api/action {
         limit_except POST { deny all; }
         limit_req zone=pve_actions burst=4 nodelay;
-        proxy_pass http://127.0.0.1:8080;
+        proxy_pass [http://127.0.0.1:8080](http://127.0.0.1:8080);
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-Proto https;
@@ -93,7 +116,7 @@ server {
     location / {
         limit_except GET HEAD { deny all; }
         limit_req zone=pve_global burst=20 nodelay;
-        proxy_pass http://127.0.0.1:8080;
+        proxy_pass [http://127.0.0.1:8080](http://127.0.0.1:8080);
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-Proto https;
@@ -150,6 +173,8 @@ HostKeyAlgorithms ssh-ed25519,rsa-sha2-512,rsa-sha2-256
 PubkeyAcceptedAlgorithms ssh-ed25519,sk-ssh-ed25519@openssh.com,rsa-sha2-512,rsa-sha2-256
 ```
 
+**Évolution OpenSSH 9.9+ (Post-Quantique & pénalités natives) :** sur les systèmes récents (Debian 13, Ubuntu 24.04+, Proxmox VE 9), vous pouvez placer `mlkem768x25519-sha256` en tête de `KexAlgorithms` et activer `PerSourcePenalties` avec `PerSourcePenaltyExemptList` pour l'IP du contrôleur et des nœuds PVE.
+
 **Exception requise sur les nœuds Proxmox (`pve1`, `pve2`)** : les migrations (`pct`/`qm migrate`) et `pvesr` utilisent SSH en tant que `root` par clé entre nœuds. Sur les PVE uniquement, adapter `AllowUsers` et ajouter le bloc `Match` en fin de fichier :
 
 ```sshconfig
@@ -160,9 +185,19 @@ Match Address 198.18.10.1,198.18.10.2
     AllowTcpForwarding local
 ```
 
+**Confinement recommandé dans `authorized_keys` :**
+* Compte `ansible` sur les nœuds PVE (restreint à l'IP du contrôleur ; `pty` conservé pour `sudo`) :
+  ```text
+  restrict,pty,from="198.18.10.254/32",no-agent-forwarding,no-port-forwarding,no-X11-forwarding ssh-ed25519 AAAA...
+  ```
+* Compte `bkp-pull` sur une VM externe (commande forcée lecture seule sans TTY) :
+  ```text
+  command="sudo /usr/local/sbin/bkp-pull-stream.bash",from="198.18.10.1/32",no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-pty ssh-ed25519 AAAA...
+  ```
+
 ## Audit rapide Bash (à exécuter sur chaque machine)
 
-Permet de vérifier sans outil tiers la conformité SSH, `sudoers`, verrouillage des mots de passe (`passwd -l`, jamais `passwd -d`) et présence des clés :
+Permet de vérifier sans outil tiers la conformité SSH, `sudoers`, état des mots de passe (`L` ou `NP` sur les comptes sans `sudo` mot de passe ; `P` attendu sur `ansible` en mode Zero-Trust Vault, jamais `NP`), droits des clés et `sudo-io` :
 
 ```bash
 echo "=== 1. SSH ==="
@@ -172,10 +207,13 @@ sudo sshd -T | grep -E '^(permitrootlogin|passwordauthentication|kbdinteractivea
 echo "=== 2. SUDOERS (aucun point dans le nom de fichier) ==="
 sudo ls -la /etc/sudoers.d/
 sudo visudo -c
+sudo grep -rn 'NOPASSWD' /etc/sudoers /etc/sudoers.d/ 2>/dev/null || true
 
-echo "=== 3. MOTS DE PASSE (attendu: L ou NP en 2e colonne, jamais P) ==="
-sudo passwd -S root admin 2>/dev/null
+echo "=== 3. MOTS DE PASSE (jamais NP ; P attendu sur ansible si mode Vault) ==="
+sudo passwd -S root admin ansible 2>/dev/null
 
-echo "=== 4. CLES SSH ==="
+echo "=== 4. CLES SSH, VAULT & SUDO-IO ==="
 sudo ls -la /home/admin/.ssh/authorized_keys /home/ansible/.ssh/authorized_keys 2>/dev/null
+sudo ls -la /etc/ansible/.vault_pass /home/ansible/pve-controller/state/auth_secret.key 2>/dev/null
+sudo sudoreplay -l 2>/dev/null | tail -n 10
 ```
