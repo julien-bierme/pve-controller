@@ -183,7 +183,7 @@ FN_PUSH_RSYNC()
   sync
   rsync -aAX --inplace --numeric-ids --delete --stats \
     $OPTS_EXCL \
-    --rsync-path="sudo rsync" \
+    --rsync-path="sudo /usr/bin/rsync" \
     -e "sudo -u $USER_SSH_LOCAL ssh -o BatchMode=yes -o ConnectTimeout=20 -o ServerAliveInterval=30 -o ServerAliveCountMax=3" \
     / "$DEST_RSYNC_SSH:$DEST_RSYNC_DIR/"
   CODE_RSYNC=$?
@@ -233,7 +233,7 @@ FN_PUSH_PROJECTS()
   rsync -rltRs --inplace --delete --delete-excluded --stats \
     --no-owner --no-group --no-perms --chmod=D750,F640 \
     $OPTS_EXCL \
-    --rsync-path="sudo rsync" \
+    --rsync-path="sudo /usr/bin/rsync" \
     -e "sudo -u $USER_SSH_LOCAL ssh -o BatchMode=yes -o ConnectTimeout=20 -o ServerAliveInterval=30 -o ServerAliveCountMax=3" \
     $LISTE_EXISTANTS "$DEST_RSYNC_SSH:$DEST_PROJ_DIR/"
   CODE_RSYNC=$?

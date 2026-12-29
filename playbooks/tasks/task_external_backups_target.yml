@@ -1,0 +1,872 @@
+#
+# Auteur       : Julien Bierme
+# Fichier      : task_external_backups_target.yml
+# Description  : Execute ZFS, Projets et IMG pour 1 cible via delegate_to BULK.
+#
+################################################################################
+
+# ------------------------------------ #
+#    DEBUT   task_ext_backups_target   #
+# ------------------------------------ #
+
+---
+- name: "ExtBackup ({{ ext_target.name }}) - Initialisation des parametres cible"
+  ansible.builtin.set_fact:
+    ext_cur_types: {}
+    ext_force: "{{ force_external_backups | default(false) | bool }}"
+    ext_prev_types: >-
+      {{
+        (ext_bkp_prev_state.machines | default({}))
+        .get(ext_target.id, {})
+        .get('types', {})
+      }}
+    ext_cfg_zfs: "{{ (ext_target.types | default({})).get('zfs_sync', {}) }}"
+    ext_cfg_proj: "{{ (ext_target.types | default({})).get('projects', {}) }}"
+    ext_cfg_img: "{{ (ext_target.types | default({})).get('full_img', {}) }}"
+
+- name: "ExtBackup ({{ ext_target.name }}) - Evaluation des intervalles"
+  ansible.builtin.set_fact:
+    ext_en_zfs: "{{ ext_cfg_zfs.enabled | default(true) | bool }}"
+    ext_en_proj: "{{ ext_cfg_proj.enabled | default(true) | bool }}"
+    ext_en_img: "{{ ext_cfg_img.enabled | default(false) | bool }}"
+    ext_due_zfs: >-
+      {{
+        (ext_cfg_zfs.enabled | default(true) | bool)
+        and (
+          ext_force
+          or ((ext_prev_types.get('zfs_sync', {}).get('status', 'NEVER')) != 'OK')
+          or (
+            (ext_bkp_now_epoch | int)
+            - (ext_prev_types.get('zfs_sync', {}).get('epoch', 0) | int)
+            >= ((ext_cfg_zfs.interval_days | default(1) | int) * 86400 - 3600)
+          )
+        )
+      }}
+    ext_due_proj: >-
+      {{
+        (ext_cfg_proj.enabled | default(true) | bool)
+        and (
+          ext_force
+          or ((ext_prev_types.get('projects', {}).get('status', 'NEVER')) != 'OK')
+          or (
+            (ext_bkp_now_epoch | int)
+            - (ext_prev_types.get('projects', {}).get('epoch', 0) | int)
+            >= ((ext_cfg_proj.interval_days | default(1) | int) * 86400 - 3600)
+          )
+        )
+      }}
+    ext_due_img: >-
+      {{
+        (ext_cfg_img.enabled | default(false) | bool)
+        and (
+          ext_force
+          or ((ext_prev_types.get('full_img', {}).get('status', 'NEVER')) != 'OK')
+          or (
+            (ext_bkp_now_epoch | int)
+            - (ext_prev_types.get('full_img', {}).get('epoch', 0) | int)
+            >= ((ext_cfg_img.interval_days | default(28) | int) * 86400 - 3600)
+          )
+        )
+      }}
+
+- name: "ExtBackup ({{ ext_target.name }}) - Conservation des statuts recents"
+  ansible.builtin.set_fact:
+    ext_cur_types: >-
+      {{
+        ext_cur_types
+        | combine(
+            {'zfs_sync': ext_prev_types['zfs_sync']}
+            if (ext_en_zfs and not ext_due_zfs and 'zfs_sync' in ext_prev_types)
+            else {}
+          )
+        | combine(
+            {'projects': ext_prev_types['projects']}
+            if (ext_en_proj and not ext_due_proj and 'projects' in ext_prev_types)
+            else {}
+          )
+        | combine(
+            {'full_img': ext_prev_types['full_img']}
+            if (ext_en_img and not ext_due_img and 'full_img' in ext_prev_types)
+            else {}
+          )
+      }}
+
+# ============================================================================ #
+# PILIER 1 : zfs_sync (local_push ou remote_pull + snapshot natif sur BULK)    #
+# ============================================================================ #
+
+- name: "ExtBackup ({{ ext_target.name }}) - ZFS local_push depuis controleur"
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      T0=$(date +%s)
+      sudo /usr/local/sbin/bkp-pull-stream.bash push_rsync >/dev/null
+      RC=$?
+      DUR=$(($(date +%s) - T0))
+      printf 'EXTRES:%s:%s\n' "$RC" "$DUR"
+  register: ext_zfs_push_raw
+  failed_when: false
+  changed_when: true
+  when:
+    - ext_due_zfs | bool
+    - ext_target.method == 'local_push'
+
+- name: "ExtBackup ({{ ext_target.name }}) - Lecture resultat push ZFS"
+  ansible.builtin.set_fact:
+    ext_zfs_push_line: >-
+      {{
+        (
+          ext_zfs_push_raw.stdout_lines | default([])
+          | select('match', '^EXTRES:') | list | last
+        ) | default('EXTRES:1:0', true)
+      }}
+  when:
+    - ext_due_zfs | bool
+    - ext_target.method == 'local_push'
+
+- name: "ExtBackup ({{ ext_target.name }}) - ZFS remote_pull + snapshot sur BULK"
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      set -o pipefail
+      METHOD="{{ ext_target.method }}"
+      ZFS_DS="{{ ext_target.zfs_dataset }}"
+      STAMP="{{ ext_bkp_stamp }}"
+      SENT_ZFS="{{ ext_target.sentinel_zfs | default('etc/passwd') }}"
+      RET_SNAP="{{ external_backups_zfs_snap_retention_days | default(30) }}"
+      SSH_KEY="{{ external_backups_ssh_key_on_pve }}"
+      REM_USER="{{ ext_target.ssh_user | default('bkp-pull') }}"
+      REM_HOST="{{ ext_target.ssh_host | default('') }}"
+      REM_PORT="{{ ext_target.ssh_port | default(22) }}"
+      T0=$(date +%s)
+
+      MNT_DIR=$(zfs get -H -o value mountpoint "$ZFS_DS" 2>/dev/null)
+      if [ -z "$MNT_DIR" ] || [ ! -d "$MNT_DIR" ]
+      then
+        echo "ERR:0:Dataset ZFS introuvable ($ZFS_DS)"
+        exit 0
+      fi
+
+      if [ "$METHOD" = "remote_pull" ]
+      then
+        rsync -aAX --inplace --numeric-ids --delete --stats \
+          --exclude=/proc/* --exclude=/sys/* --exclude=/dev/* \
+          --exclude=/run/* --exclude=/tmp/* --exclude=/mnt/* \
+          --exclude=/media/* --exclude=/lost+found \
+          --exclude=/var/cache/apt/archives/* --exclude=/var/tmp/* \
+          --exclude=*/SAUVEGARDES_1MOIS \
+          -e "ssh -i $SSH_KEY -p $REM_PORT -o BatchMode=yes -o ConnectTimeout=20 -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o StrictHostKeyChecking=accept-new" \
+          "$REM_USER@$REM_HOST:/" "$MNT_DIR/" >/dev/null
+        RC=$?
+        if [ "$RC" -ne 0 ] && [ "$RC" -ne 24 ]
+        then
+          DUR=$(($(date +%s) - T0))
+          echo "ERR:$DUR:Echec rsync ZFS remote_pull (rc=$RC)"
+          exit 0
+        fi
+      fi
+
+      POOL_NAME=$(echo "$ZFS_DS" | cut -d/ -f1)
+      SNAP_NAME="$ZFS_DS@bkp-$STAMP"
+
+      if ! zpool status -x "$POOL_NAME" 2>/dev/null | grep -q "is healthy"
+      then
+        DUR=$(($(date +%s) - T0))
+        echo "ERR:$DUR:Pool ZFS $POOL_NAME non sain"
+        exit 0
+      fi
+
+      if ! zfs snapshot "$SNAP_NAME" 2>/dev/null
+      then
+        DUR=$(($(date +%s) - T0))
+        echo "ERR:$DUR:Echec creation snapshot $SNAP_NAME"
+        exit 0
+      fi
+
+      SNAP_PATH="$MNT_DIR/.zfs/snapshot/bkp-$STAMP/$SENT_ZFS"
+      if [ -n "$SENT_ZFS" ] && [ ! -s "$SNAP_PATH" ]
+      then
+        zfs destroy "$SNAP_NAME" 2>/dev/null || true
+        DUR=$(($(date +%s) - T0))
+        echo "ERR:$DUR:Sentinelle absente dans snapshot ($SENT_ZFS)"
+        exit 0
+      fi
+
+      NOW_S=$(date +%s)
+      MAX_AGE_S=$((RET_SNAP * 86400))
+      for LINE in $(zfs list -H -p -t snapshot -o name,creation "$ZFS_DS" 2>/dev/null | awk '{print $1"|"$2}')
+      do
+        S_NAME=$(echo "$LINE" | cut -d'|' -f1)
+        S_CR=$(echo "$LINE" | cut -d'|' -f2)
+        case "$S_NAME" in
+          *@bkp-*)
+            if [ "$S_NAME" != "$SNAP_NAME" ] && [ $((NOW_S - S_CR)) -gt "$MAX_AGE_S" ]
+            then
+              zfs destroy "$S_NAME" 2>/dev/null || true
+            fi
+            ;;
+        esac
+      done
+
+      USED_BYTES=$(zfs get -Hpo value used "$ZFS_DS" 2>/dev/null || echo 0)
+      SIZE_MB=$((USED_BYTES / 1048576))
+      SNAP_CNT=$(zfs list -H -t snapshot -o name "$ZFS_DS" 2>/dev/null | grep -c '@bkp-' || true)
+      DUR=$(($(date +%s) - T0))
+      echo "OK:$DUR:$SIZE_MB:bkp-$STAMP:$SNAP_CNT"
+  delegate_to: "{{ external_backups_storage_node }}"
+  become: true
+  register: ext_zfs_bulk_raw
+  failed_when: false
+  changed_when: true
+  when:
+    - ext_due_zfs | bool
+    - >-
+      (ext_target.method == 'remote_pull')
+      or ((ext_zfs_push_line | default('EXTRES:1:0')).split(':')[1] == '0')
+
+- name: "ExtBackup ({{ ext_target.name }}) - Extraction resultat BULK zfs_sync"
+  ansible.builtin.set_fact:
+    ext_zfs_bulk_line: >-
+      {{
+        (
+          ext_zfs_bulk_raw.stdout_lines | default([])
+          | select('match', '^(OK|ERR):') | list | last
+        ) | default('', true)
+      }}
+  when: ext_due_zfs | bool
+
+- name: "ExtBackup ({{ ext_target.name }}) - Consolidation resultat zfs_sync"
+  ansible.builtin.set_fact:
+    ext_cur_types: >-
+      {{
+        ext_cur_types | combine({
+          'zfs_sync': (
+            {
+              'status': 'FAILED',
+              'verified': false,
+              'timestamp': ext_bkp_now_iso,
+              'epoch': (ext_bkp_now_epoch | int),
+              'duration_sec': (ext_zfs_push_line.split(':')[2] | int),
+              'size_mb': 0,
+              'error': 'Echec push_rsync local (rc=' ~ ext_zfs_push_line.split(':')[1] ~ ')'
+            }
+            if (
+              ext_target.method == 'local_push'
+              and ext_zfs_push_line.split(':')[1] != '0'
+            )
+            else (
+              {
+                'status': 'OK',
+                'verified': true,
+                'timestamp': ext_bkp_now_iso,
+                'epoch': (ext_bkp_now_epoch | int),
+                'duration_sec': (
+                  (ext_zfs_bulk_line.split(':')[1] | int)
+                  + (
+                      (ext_zfs_push_line.split(':')[2] | int)
+                      if (ext_target.method == 'local_push')
+                      else 0
+                    )
+                ),
+                'size_mb': (ext_zfs_bulk_line.split(':')[2] | int),
+                'snapshot': ext_zfs_bulk_line.split(':')[3],
+                'snap_count': (ext_zfs_bulk_line.split(':')[4] | int),
+                'error': ''
+              }
+              if (ext_zfs_bulk_line is match('^OK:'))
+              else {
+                'status': 'FAILED',
+                'verified': false,
+                'timestamp': ext_bkp_now_iso,
+                'epoch': (ext_bkp_now_epoch | int),
+                'duration_sec': (
+                  (ext_zfs_bulk_line.split(':')[1] | int)
+                  if (ext_zfs_bulk_line is match('^ERR:'))
+                  else 0
+                ),
+                'size_mb': 0,
+                'error': (
+                  ext_zfs_bulk_line.split(':', 2)[2]
+                  if (ext_zfs_bulk_line is match('^ERR:'))
+                  else ('Echec tache ZFS sur BULK : ' ~ (ext_zfs_bulk_raw.stderr | default('erreur inconnue') | trim))
+                )
+              }
+            )
+          )
+        })
+      }}
+  when: ext_due_zfs | bool
+
+# ============================================================================ #
+# PILIER 2 : projects (mkdir/pull/verify/chown natifs sur BULK)                #
+# ============================================================================ #
+
+- name: "ExtBackup ({{ ext_target.name }}) - Preparation dossier Projets sur BULK"
+  ansible.builtin.file:
+    path: "{{ external_backups_base_dir }}/{{ ext_target.dest_dir_projects }}"
+    state: directory
+    mode: "0750"
+  delegate_to: "{{ external_backups_storage_node }}"
+  become: true
+  register: ext_proj_mkdir_raw
+  failed_when: false
+  when:
+    - ext_due_proj | bool
+    - ext_target.method == 'local_push'
+
+- name: "ExtBackup ({{ ext_target.name }}) - Projets local_push depuis controleur"
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      T0=$(date +%s)
+      sudo /usr/local/sbin/bkp-pull-stream.bash push_projects >/dev/null
+      RC=$?
+      DUR=$(($(date +%s) - T0))
+      printf 'EXTRES:%s:%s\n' "$RC" "$DUR"
+  register: ext_proj_push_raw
+  failed_when: false
+  changed_when: true
+  when:
+    - ext_due_proj | bool
+    - ext_target.method == 'local_push'
+    - not (ext_proj_mkdir_raw.failed | default(false))
+
+- name: "ExtBackup ({{ ext_target.name }}) - Lecture resultat push Projets"
+  ansible.builtin.set_fact:
+    ext_proj_push_line: >-
+      {{
+        (
+          ext_proj_push_raw.stdout_lines | default([])
+          | select('match', '^EXTRES:') | list | last
+        ) | default('EXTRES:1:0', true)
+      }}
+  when:
+    - ext_due_proj | bool
+    - ext_target.method == 'local_push'
+    - not (ext_proj_mkdir_raw.failed | default(false))
+
+- name: "ExtBackup ({{ ext_target.name }}) - Projets pull/verify/chown sur BULK"
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      set -o pipefail
+      METHOD="{{ ext_target.method }}"
+      BASE_REF="{{ external_backups_base_dir }}"
+      DEST_D="$BASE_REF/{{ ext_target.dest_dir_projects }}"
+      SENT_PROJ="{{ ext_target.sentinel_projects | default('') }}"
+      PATHS_STR="{{ (ext_target.projects_paths | default([])) | join('|') }}"
+      EXCL_STR="{{ (ext_target.projects_excludes | default([])) | join('|') }}"
+      OWN_CONF="{{ external_backups_chown | default('auto') }}"
+      SSH_KEY="{{ external_backups_ssh_key_on_pve }}"
+      REM_USER="{{ ext_target.ssh_user | default('bkp-pull') }}"
+      REM_HOST="{{ ext_target.ssh_host | default('') }}"
+      REM_PORT="{{ ext_target.ssh_port | default(22) }}"
+      T0=$(date +%s)
+
+      mkdir -p "$DEST_D"
+
+      if [ "$METHOD" = "remote_pull" ]
+      then
+        if [ -z "$PATHS_STR" ]
+        then
+          echo "ERR:0:Aucun chemin projet configure dans projects_paths"
+          exit 0
+        fi
+
+        EXCL_ARGS=()
+        while IFS= read -r MOTIF
+        do
+          if [ -n "$MOTIF" ]
+          then
+            EXCL_ARGS+=("--exclude=$MOTIF")
+          fi
+        done < <(printf '%s\n' "$EXCL_STR" | tr '|' '\n')
+
+        CTL_SOCK="/tmp/bkp-proj-$$.sock"
+        SSH_CMD="ssh -i $SSH_KEY -p $REM_PORT -o BatchMode=yes -o ConnectTimeout=20 -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o StrictHostKeyChecking=accept-new -o ControlMaster=auto -o ControlPersist=30s -o ControlPath=$CTL_SOCK"
+        OK_CNT=0
+        LAST_ERR=""
+
+        while IFS= read -r REL
+        do
+          REL="${REL#/}"
+          if [ -z "$REL" ]
+          then
+            continue
+          fi
+
+          ERR_OUT=$(rsync -rltR --inplace --delete --delete-excluded \
+            --no-owner --no-group --no-perms --chmod=D750,F640 \
+            "${EXCL_ARGS[@]}" \
+            -e "$SSH_CMD" \
+            "$REM_USER@$REM_HOST:/$REL" "$DEST_D/" 2>&1 >/dev/null)
+          RC=$?
+
+          if [ "$RC" -eq 0 ] || [ "$RC" -eq 24 ]
+          then
+            OK_CNT=$((OK_CNT + 1))
+            continue
+          fi
+
+          if [ "$RC" -eq 23 ] && echo "$ERR_OUT" | grep -q "No such file or directory"
+          then
+            continue
+          fi
+
+          LAST_ERR="Echec pull projets /$REL (rc=$RC)"
+          break
+        done < <(printf '%s\n' "$PATHS_STR" | tr '|' '\n')
+
+        ssh -S "$CTL_SOCK" -O exit "$REM_USER@$REM_HOST" >/dev/null 2>&1 || true
+        rm -f "$CTL_SOCK"
+
+        if [ -n "$LAST_ERR" ]
+        then
+          DUR=$(($(date +%s) - T0))
+          echo "ERR:$DUR:$LAST_ERR"
+          exit 0
+        fi
+
+        if [ "$OK_CNT" -eq 0 ]
+        then
+          DUR=$(($(date +%s) - T0))
+          echo "ERR:$DUR:Aucun chemin de projects_paths trouve sur $REM_HOST"
+          exit 0
+        fi
+      fi
+
+      if [ -n "$SENT_PROJ" ] && [ ! -e "$DEST_D/$SENT_PROJ" ]
+      then
+        DUR=$(($(date +%s) - T0))
+        echo "ERR:$DUR:Sentinelle projets absente ($SENT_PROJ)"
+        exit 0
+      fi
+
+      NB_F=$(find "$DEST_D" -type f | head -n 1 | wc -l)
+      if [ "$NB_F" -lt 1 ]
+      then
+        DUR=$(($(date +%s) - T0))
+        echo "ERR:$DUR:Dossier projets vide apres sync"
+        exit 0
+      fi
+
+      OWN_PAIR=""
+      if [ "$OWN_CONF" = "auto" ]
+      then
+        OWN_PAIR=$(stat -c '%u:%g' "$BASE_REF" 2>/dev/null)
+      elif [ -n "$OWN_CONF" ] && [ "$OWN_CONF" != "none" ]
+      then
+        OWN_PAIR="$OWN_CONF"
+      fi
+      if echo "$OWN_PAIR" | grep -qE '^[0-9]+:[0-9]+$'
+      then
+        OWN_U=$(echo "$OWN_PAIR" | cut -d: -f1)
+        OWN_G=$(echo "$OWN_PAIR" | cut -d: -f2)
+        find "$DEST_D" \( ! -uid "$OWN_U" -o ! -gid "$OWN_G" \) \
+          -exec chown -h "$OWN_U:$OWN_G" {} + 2>/dev/null || true
+      fi
+
+      SIZE_MB=$(du -sm "$DEST_D" | awk '{print $1}')
+      DUR=$(($(date +%s) - T0))
+      echo "OK:$DUR:$SIZE_MB:sync-direct"
+  delegate_to: "{{ external_backups_storage_node }}"
+  become: true
+  register: ext_proj_bulk_raw
+  failed_when: false
+  changed_when: true
+  when:
+    - ext_due_proj | bool
+    - >-
+      (ext_target.method == 'remote_pull')
+      or (
+        not (ext_proj_mkdir_raw.failed | default(false))
+        and (ext_proj_push_line | default('EXTRES:1:0')).split(':')[1] == '0'
+      )
+
+- name: "ExtBackup ({{ ext_target.name }}) - Extraction resultat BULK projects"
+  ansible.builtin.set_fact:
+    ext_proj_bulk_line: >-
+      {{
+        (
+          ext_proj_bulk_raw.stdout_lines | default([])
+          | select('match', '^(OK|ERR):') | list | last
+        ) | default('', true)
+      }}
+  when: ext_due_proj | bool
+
+- name: "ExtBackup ({{ ext_target.name }}) - Consolidation resultat projects"
+  ansible.builtin.set_fact:
+    ext_cur_types: >-
+      {{
+        ext_cur_types | combine({
+          'projects': (
+            {
+              'status': 'FAILED',
+              'verified': false,
+              'timestamp': ext_bkp_now_iso,
+              'epoch': (ext_bkp_now_epoch | int),
+              'duration_sec': 0,
+              'size_mb': 0,
+              'error': 'Echec creation dossier projets sur BULK'
+            }
+            if (
+              ext_target.method == 'local_push'
+              and (ext_proj_mkdir_raw.failed | default(false))
+            )
+            else (
+              {
+                'status': 'FAILED',
+                'verified': false,
+                'timestamp': ext_bkp_now_iso,
+                'epoch': (ext_bkp_now_epoch | int),
+                'duration_sec': (ext_proj_push_line.split(':')[2] | int),
+                'size_mb': 0,
+                'error': 'Echec push_projects local (rc=' ~ ext_proj_push_line.split(':')[1] ~ ')'
+              }
+              if (
+                ext_target.method == 'local_push'
+                and ext_proj_push_line.split(':')[1] != '0'
+              )
+              else (
+                {
+                  'status': 'OK',
+                  'verified': true,
+                  'timestamp': ext_bkp_now_iso,
+                  'epoch': (ext_bkp_now_epoch | int),
+                  'duration_sec': (
+                    (ext_proj_bulk_line.split(':')[1] | int)
+                    + (
+                        (ext_proj_push_line.split(':')[2] | int)
+                        if (ext_target.method == 'local_push')
+                        else 0
+                      )
+                  ),
+                  'size_mb': (ext_proj_bulk_line.split(':')[2] | int),
+                  'file': ext_proj_bulk_line.split(':')[3],
+                  'error': ''
+                }
+                if (ext_proj_bulk_line is match('^OK:'))
+                else {
+                  'status': 'FAILED',
+                  'verified': false,
+                  'timestamp': ext_bkp_now_iso,
+                  'epoch': (ext_bkp_now_epoch | int),
+                  'duration_sec': (
+                    (ext_proj_bulk_line.split(':')[1] | int)
+                    if (ext_proj_bulk_line is match('^ERR:'))
+                    else 0
+                  ),
+                  'size_mb': 0,
+                  'error': (
+                    ext_proj_bulk_line.split(':', 2)[2]
+                    if (ext_proj_bulk_line is match('^ERR:'))
+                    else ('Echec tache Projets sur BULK : ' ~ (ext_proj_bulk_raw.stderr | default('erreur inconnue') | trim))
+                  )
+                }
+              )
+            )
+          )
+        })
+      }}
+  when: ext_due_proj | bool
+
+# ============================================================================ #
+# PILIER 3 : full_img (optionnel, zero sudo SSH via sas incoming ansible:0700) #
+# ============================================================================ #
+
+- name: "ExtBackup ({{ ext_target.name }}) - Sas incoming pour full_img local_push"
+  ansible.builtin.file:
+    path: "{{ external_backups_incoming_dir | default('/var/tmp/pve-bkp-incoming') }}"
+    state: directory
+    owner: "{{ hostvars[external_backups_storage_node].ansible_user | default('ansible') }}"
+    group: "{{ hostvars[external_backups_storage_node].ansible_user | default('ansible') }}"
+    mode: "0700"
+  delegate_to: "{{ external_backups_storage_node }}"
+  become: true
+  register: ext_img_prep_raw
+  failed_when: false
+  when:
+    - ext_due_img | bool
+    - ext_target.method == 'local_push'
+
+- name: "ExtBackup ({{ ext_target.name }}) - Stream full_img sans sudo SSH"
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      set -o pipefail
+      PVE_IP="{{ hostvars[external_backups_storage_node].ansible_host }}"
+      PVE_USER="{{ hostvars[external_backups_storage_node].ansible_user | default('ansible') }}"
+      PVE_KEY="{{ hostvars[external_backups_storage_node].ansible_ssh_private_key_file | default('') }}"
+      INC_DIR="{{ external_backups_incoming_dir | default('/var/tmp/pve-bkp-incoming') }}"
+      INC_F="$INC_DIR/.{{ ext_target.id }}-full-{{ ext_bkp_stamp }}.img.gz.tmp"
+      SSH_OPTS="-o BatchMode=yes -o ConnectTimeout=20 -o ServerAliveInterval=30 -o ServerAliveCountMax=3"
+      if [ -n "$PVE_KEY" ]
+      then
+        SSH_OPTS="$SSH_OPTS -i $PVE_KEY"
+      fi
+      Q_INC=$(printf '%q' "$INC_F")
+      T0=$(date +%s)
+      sudo /usr/local/sbin/bkp-pull-stream.bash full_img \
+        | ssh $SSH_OPTS "$PVE_USER@$PVE_IP" "cat > $Q_INC"
+      RC=$?
+      if [ "$RC" -ne 0 ]
+      then
+        ssh $SSH_OPTS "$PVE_USER@$PVE_IP" "rm -f $Q_INC" >/dev/null 2>&1 || true
+      fi
+      DUR=$(($(date +%s) - T0))
+      printf 'EXTRES:%s:%s\n' "$RC" "$DUR"
+  register: ext_img_push_raw
+  failed_when: false
+  changed_when: true
+  when:
+    - ext_due_img | bool
+    - ext_target.method == 'local_push'
+    - not (ext_img_prep_raw.failed | default(false))
+
+- name: "ExtBackup ({{ ext_target.name }}) - Lecture resultat push full_img"
+  ansible.builtin.set_fact:
+    ext_img_push_line: >-
+      {{
+        (
+          ext_img_push_raw.stdout_lines | default([])
+          | select('match', '^EXTRES:') | list | last
+        ) | default('EXTRES:1:0', true)
+      }}
+  when:
+    - ext_due_img | bool
+    - ext_target.method == 'local_push'
+    - not (ext_img_prep_raw.failed | default(false))
+
+- name: "ExtBackup ({{ ext_target.name }}) - Pull/validation full_img sur BULK"
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      set -o pipefail
+      METHOD="{{ ext_target.method }}"
+      BASE_REF="{{ external_backups_base_dir }}"
+      DEST_D="$BASE_REF/{{ ext_target.dest_dir_total }}"
+      PREFIX="{{ ext_target.id }}-full"
+      STAMP="{{ ext_bkp_stamp }}"
+      RET_D="{{ external_backups_img_retention_days | default(35) }}"
+      OWN_CONF="{{ external_backups_chown | default('auto') }}"
+      SSH_KEY="{{ external_backups_ssh_key_on_pve }}"
+      REM_USER="{{ ext_target.ssh_user | default('bkp-pull') }}"
+      REM_HOST="{{ ext_target.ssh_host | default('') }}"
+      REM_PORT="{{ ext_target.ssh_port | default(22) }}"
+      INC_DIR="{{ external_backups_incoming_dir | default('/var/tmp/pve-bkp-incoming') }}"
+      INC_F="$INC_DIR/.$PREFIX-$STAMP.img.gz.tmp"
+      TMP_F="$DEST_D/.$PREFIX-$STAMP.img.gz.tmp"
+      FIN_F="$DEST_D/$PREFIX-$STAMP.img.gz"
+      T0=$(date +%s)
+
+      mkdir -p "$DEST_D"
+
+      if [ "$METHOD" = "remote_pull" ]
+      then
+        if ! ssh -T -i "$SSH_KEY" -p "$REM_PORT" \
+          -o BatchMode=yes -o ConnectTimeout=20 \
+          -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
+          -o StrictHostKeyChecking=accept-new \
+          "$REM_USER@$REM_HOST" "full_img" > "$TMP_F"
+        then
+          rm -f "$TMP_F"
+          DUR=$(($(date +%s) - T0))
+          echo "ERR:$DUR:Echec flux SSH remote_pull full_img"
+          exit 0
+        fi
+      else
+        if [ ! -s "$INC_F" ]
+        then
+          rm -f "$INC_F"
+          DUR=$(($(date +%s) - T0))
+          echo "ERR:$DUR:Fichier incoming full_img absent ou vide"
+          exit 0
+        fi
+        mv -f "$INC_F" "$TMP_F"
+      fi
+
+      if [ ! -s "$TMP_F" ]
+      then
+        rm -f "$TMP_F"
+        DUR=$(($(date +%s) - T0))
+        echo "ERR:$DUR:Fichier image vide apres transfert"
+        exit 0
+      fi
+
+      if command -v pigz >/dev/null 2>&1
+      then
+        TEST_CMD="pigz -t"
+      else
+        TEST_CMD="gzip -t"
+      fi
+
+      if ! $TEST_CMD "$TMP_F" 2>/dev/null
+      then
+        rm -f "$TMP_F"
+        DUR=$(($(date +%s) - T0))
+        echo "ERR:$DUR:Echec controle gzip/pigz (flux corrompu)"
+        exit 0
+      fi
+
+      HDR_F="/tmp/bkp_hdr_$$.img"
+      zcat "$TMP_F" 2>/dev/null | dd bs=1M count=2 status=none > "$HDR_F"
+      if ! sfdisk -d "$HDR_F" >/dev/null 2>&1
+      then
+        rm -f "$HDR_F" "$TMP_F"
+        DUR=$(($(date +%s) - T0))
+        echo "ERR:$DUR:Table de partitions invalide dans img.gz"
+        exit 0
+      fi
+      rm -f "$HDR_F"
+
+      chmod 640 "$TMP_F"
+      mv -f "$TMP_F" "$FIN_F"
+      (cd "$DEST_D" && sha256sum "$(basename "$FIN_F")" > "$(basename "$FIN_F").sha256")
+      if ! (cd "$DEST_D" && sha256sum -c "$(basename "$FIN_F").sha256" >/dev/null 2>&1)
+      then
+        DUR=$(($(date +%s) - T0))
+        echo "ERR:$DUR:Echec verification sha256sum"
+        exit 0
+      fi
+
+      OWN_PAIR=""
+      if [ "$OWN_CONF" = "auto" ]
+      then
+        OWN_PAIR=$(stat -c '%u:%g' "$BASE_REF" 2>/dev/null)
+      elif [ -n "$OWN_CONF" ] && [ "$OWN_CONF" != "none" ]
+      then
+        OWN_PAIR="$OWN_CONF"
+      fi
+      if echo "$OWN_PAIR" | grep -qE '^[0-9]+:[0-9]+$'
+      then
+        chown -h "$OWN_PAIR" "$FIN_F" "$FIN_F.sha256" 2>/dev/null || true
+      fi
+
+      KEEP_NAME=$(basename "$FIN_F")
+      find "$DEST_D" -maxdepth 1 -type f -name "$PREFIX-*.img.gz" \
+        -mtime +"$RET_D" ! -name "$KEEP_NAME" \
+        -exec rm -f {} {}.sha256 \;
+
+      SIZE_MB=$(du -m "$FIN_F" | awk '{print $1}')
+      DUR=$(($(date +%s) - T0))
+      echo "OK:$DUR:$SIZE_MB:$KEEP_NAME"
+  delegate_to: "{{ external_backups_storage_node }}"
+  become: true
+  register: ext_img_bulk_raw
+  failed_when: false
+  changed_when: true
+  when:
+    - ext_due_img | bool
+    - >-
+      (ext_target.method == 'remote_pull')
+      or (
+        not (ext_img_prep_raw.failed | default(false))
+        and (ext_img_push_line | default('EXTRES:1:0')).split(':')[1] == '0'
+      )
+
+- name: "ExtBackup ({{ ext_target.name }}) - Extraction resultat BULK full_img"
+  ansible.builtin.set_fact:
+    ext_img_bulk_line: >-
+      {{
+        (
+          ext_img_bulk_raw.stdout_lines | default([])
+          | select('match', '^(OK|ERR):') | list | last
+        ) | default('', true)
+      }}
+  when: ext_due_img | bool
+
+- name: "ExtBackup ({{ ext_target.name }}) - Consolidation resultat full_img"
+  ansible.builtin.set_fact:
+    ext_cur_types: >-
+      {{
+        ext_cur_types | combine({
+          'full_img': (
+            {
+              'status': 'FAILED',
+              'verified': false,
+              'timestamp': ext_bkp_now_iso,
+              'epoch': (ext_bkp_now_epoch | int),
+              'duration_sec': 0,
+              'size_mb': 0,
+              'error': 'Echec preparation sas incoming sur BULK'
+            }
+            if (
+              ext_target.method == 'local_push'
+              and (ext_img_prep_raw.failed | default(false))
+            )
+            else (
+              {
+                'status': 'FAILED',
+                'verified': false,
+                'timestamp': ext_bkp_now_iso,
+                'epoch': (ext_bkp_now_epoch | int),
+                'duration_sec': (ext_img_push_line.split(':')[2] | int),
+                'size_mb': 0,
+                'error': 'Echec flux SSH full_img local_push (rc=' ~ ext_img_push_line.split(':')[1] ~ ')'
+              }
+              if (
+                ext_target.method == 'local_push'
+                and ext_img_push_line.split(':')[1] != '0'
+              )
+              else (
+                {
+                  'status': 'OK',
+                  'verified': true,
+                  'timestamp': ext_bkp_now_iso,
+                  'epoch': (ext_bkp_now_epoch | int),
+                  'duration_sec': (
+                    (ext_img_bulk_line.split(':')[1] | int)
+                    + (
+                        (ext_img_push_line.split(':')[2] | int)
+                        if (ext_target.method == 'local_push')
+                        else 0
+                      )
+                  ),
+                  'size_mb': (ext_img_bulk_line.split(':')[2] | int),
+                  'file': ext_img_bulk_line.split(':')[3],
+                  'error': ''
+                }
+                if (ext_img_bulk_line is match('^OK:'))
+                else {
+                  'status': 'FAILED',
+                  'verified': false,
+                  'timestamp': ext_bkp_now_iso,
+                  'epoch': (ext_bkp_now_epoch | int),
+                  'duration_sec': (
+                    (ext_img_bulk_line.split(':')[1] | int)
+                    if (ext_img_bulk_line is match('^ERR:'))
+                    else 0
+                  ),
+                  'size_mb': 0,
+                  'error': (
+                    ext_img_bulk_line.split(':', 2)[2]
+                    if (ext_img_bulk_line is match('^ERR:'))
+                    else ('Echec tache full_img sur BULK : ' ~ (ext_img_bulk_raw.stderr | default('erreur inconnue') | trim))
+                  )
+                }
+              )
+            )
+          )
+        })
+      }}
+  when: ext_due_img | bool
+
+# ============================================================================ #
+# ENREGISTREMENT CONSOLIDE DE LA MACHINE                                       #
+# ============================================================================ #
+
+- name: "ExtBackup ({{ ext_target.name }}) - Ajout au dictionnaire global"
+  ansible.builtin.set_fact:
+    ext_bkp_machines_out: >-
+      {{
+        ext_bkp_machines_out | combine({
+          ext_target.id: {
+            'name': ext_target.name,
+            'types': ext_cur_types
+          }
+        })
+      }}
+
+# ---------------------------------------------------------------------------- #
+#                                    FIN                                       #
+# ---------------------------------------------------------------------------- #

@@ -9,7 +9,7 @@
 #    DEBUT      02_ansible_bkp.sudoers #
 # ------------------------------------ #
 
-ansible ALL=(root) NOPASSWD: /usr/local/sbin/bkp-pull-stream.bash projects, /usr/local/sbin/bkp-pull-stream.bash full_img, /usr/local/sbin/bkp-pull-stream.bash push_rsync
+ansible ALL=(root) NOPASSWD: /usr/local/sbin/bkp-pull-stream.bash projects, /usr/local/sbin/bkp-pull-stream.bash full_img, /usr/local/sbin/bkp-pull-stream.bash push_rsync, /usr/local/sbin/bkp-pull-stream.bash push_projects
 
 # ---------------------------------------------------------------------------- #
 #                                    FIN                                       #
