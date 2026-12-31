@@ -1,6 +1,6 @@
 # Exploitation, Sauvegarde & Dépannage
 
-[← Sécurité](SECURITY.md) | [Sauvegardes externes →](../EXTERNAL-BACKUPS.md) | [Accueil ↑](../README.md)
+[← Sécurité](SECURITY.md) | [Sauvegardes externes →](EXTERNAL-BACKUPS.md) | [Accueil ↑](../README.md)
 
 ## Interface Web & Enrôlement des appareils
 

@@ -60,7 +60,7 @@ external_backups_targets:
     ssh_port: 22
     ssh_user: "bkp-pull"
     dest_dir_total: "VPS-Externe-01/Backup Totale"
-    dest_dir_projects: "VPS-Externe-01/Fichier Projets"
+    dest_dir_projects: "VPS-Externe-01/Fichiers Projets"
     zfs_dataset: "zfs-hdd-bulk/pbs-staging/vps_externe_01"
     sentinel_zfs: "etc/passwd"
     sentinel_projects: "etc/nginx"

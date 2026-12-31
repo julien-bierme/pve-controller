@@ -74,7 +74,7 @@ Déclenché chaque matin à 07h00 par `pve-daily-maintenance.timer` (ou manuelle
 2. **Désarmement temporaire HA** si un watchdog est actif.
 3. **Réplication ZFS (`pvesr`) :** corrige automatiquement le sens d'un job si l'invité a changé de nœud, puis exécute `pvesr run` sur tout job plus ancien que `daily_repl_max_age_sec` (12 h par défaut, ou tous si `--force`).
 4. **Sauvegardes Proxmox (`vzdump`) intelligentes :** lit `/cluster/backup`, ignore les invités déjà sauvegardés depuis moins de `daily_backup_max_age_sec` (18 h), **migre temporairement l'invité** vers le nœud disposant du stockage de sauvegarde s'il n'est pas local, exécute `vzdump --remove 0`, puis **ramène l'invité sur son nœud d'origine**.
-5. **Sauvegardes externes Zero-Transit :** exécute `task_external_backups.yml` si `external_backups_enabled: true` (voir [EXTERNAL-BACKUPS.md](../EXTERNAL-BACKUPS.md)).
+5. **Sauvegardes externes Zero-Transit :** exécute `task_external_backups.yml` si `external_backups_enabled: true` (voir [EXTERNAL-BACKUPS.md](EXTERNAL-BACKUPS.md)).
 6. **Restauration du mode initial :** réapplique `switch_mode_tasks.yml` vers le mode actif d'avant maintenance (avec `stop_non_onboot: false` pour ne pas couper un invité lancé manuellement).
 
 ## Politique de stockage Ceph (`inventory/group_vars/all/ceph.yml`)

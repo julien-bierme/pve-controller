@@ -18,6 +18,7 @@ import hmac
 import http.cookies
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -29,7 +30,7 @@ import wsgiref.simple_server
 # Initialisation                                                               #
 # ---------------------------------------------------------------------------- #
 
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 HOTE_ECOUTE = "127.0.0.1"
 PORT_ECOUTE = 8080
 
@@ -249,8 +250,13 @@ def FN_VERROU_ACTIF():
 # @example
 #   FN_NETTOYER_VERROUS()
 def FN_NETTOYER_VERROUS():
+  ETAT_ACTUEL = FN_ETAT_TACHE()
+  PID_ACT = int(ETAT_ACTUEL.get("pid") or 0)
   if FN_VERROU_ACTIF():
-    return False
+    MSG = "Un job est toujours actif"
+    if PID_ACT > 0:
+      MSG = f"Job actif (PID {PID_ACT} : {ETAT_ACTUEL.get('label')}). Utilisez 'Arreter le job' si bloque."
+    return False, MSG
   JOB_VIDE = {
     "running": False,
     "action": "none",
@@ -262,7 +268,54 @@ def FN_NETTOYER_VERROUS():
   }
   FN_ECRIRE_JSON(FICHIER_JOB, JOB_VIDE)
   FN_ECRIRE_JSON(FICHIER_PROBE, {"running": False, "pid": 0, "finished_at": 0})
-  return True
+  return True, "Verrous orphelins purges."
+
+
+# @description Interrompt proprement le groupe de processus du job en cours
+# @noargs
+# @return tuple (bool succes, str message)
+# @example
+#   OK, MSG = FN_ARRETER_TACHE()
+def FN_ARRETER_TACHE():
+  ETAT_ACTUEL = FN_ETAT_TACHE()
+  PID_CIBLE = int(ETAT_ACTUEL.get("pid") or 0)
+  if PID_CIBLE <= 0 or not FN_PID_ACTIF(PID_CIBLE):
+    OK_CLEAN, MSG_CLEAN = FN_NETTOYER_VERROUS()
+    if OK_CLEAN:
+      return True, "Aucun job actif ; verrous orphelins nettoyes."
+    return False, "Verrou tenu par une tache hors dashboard (timer systemd)."
+
+  try:
+    PGID_CIBLE = os.getpgid(PID_CIBLE)
+    os.killpg(PGID_CIBLE, signal.SIGTERM)
+  except ProcessLookupError:
+    pass
+  except PermissionError:
+    return False, f"Permission refusee pour arreter PID {PID_CIBLE}."
+
+  for _ in range(10):
+    if not FN_PID_ACTIF(PID_CIBLE):
+      break
+    time.sleep(0.5)
+
+  if FN_PID_ACTIF(PID_CIBLE):
+    try:
+      os.killpg(os.getpgid(PID_CIBLE), signal.SIGKILL)
+    except Exception:
+      pass
+    time.sleep(0.5)
+
+  if not os.path.isfile(FICHIER_RC):
+    try:
+      with open(FICHIER_LOG, "a", encoding="utf-8") as FIC_L:
+        FIC_L.write("\n=== ACTION INTERROMPUE MANUELLEMENT (SIGTERM) ===\n")
+      with open(FICHIER_RC, "w", encoding="utf-8") as FIC_R:
+        FIC_R.write("143\n")
+    except Exception:
+      pass
+
+  FN_NETTOYER_VERROUS()
+  return True, f"Job PID {PID_CIBLE} interrompu et verrous liberes."
 
 
 # @description Retourne l'etat exact de la tache en arriere-plan
@@ -704,8 +757,16 @@ def FN_TRAITER_ACTION(CHARGE_JSON):
   TYPE_ACTION = str(CHARGE_JSON.get("action") or "")
 
   if TYPE_ACTION == "clear_locks":
-    NETTOYE = FN_NETTOYER_VERROUS()
-    return 200, {"ok": True, "cleared": NETTOYE}
+    NETTOYE, MSG = FN_NETTOYER_VERROUS()
+    if not NETTOYE:
+      return 409, {"ok": False, "cleared": False, "error": MSG}
+    return 200, {"ok": True, "cleared": True, "message": MSG}
+
+  if TYPE_ACTION == "stop_job":
+    ARRETE, MSG = FN_ARRETER_TACHE()
+    if not ARRETE:
+      return 409, {"ok": False, "stopped": False, "error": MSG}
+    return 200, {"ok": True, "stopped": True, "message": MSG}
 
   if TYPE_ACTION == "probe":
     CMD = [os.path.join(DOSSIER_SCRIPTS, "probe_cluster.bash")]

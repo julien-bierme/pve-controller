@@ -100,7 +100,7 @@
     executable: /bin/bash
     cmd: |
       T0=$(date +%s)
-      sudo /usr/local/sbin/bkp-pull-stream.bash push_rsync >/dev/null
+      sudo -n /usr/local/sbin/bkp-pull-stream.bash push_rsync >/dev/null
       RC=$?
       DUR=$(($(date +%s) - T0))
       printf 'EXTRES:%s:%s\n' "$RC" "$DUR"
@@ -149,7 +149,7 @@
 
       if [ "$METHOD" = "remote_pull" ]
       then
-        rsync -aAX --inplace --numeric-ids --delete --stats \
+        timeout "${EXT_RSYNC_TIMEOUT:-1800}" rsync -aAX --inplace --numeric-ids --delete --timeout=120 --stats \
           --exclude=/proc/* --exclude=/sys/* --exclude=/dev/* \
           --exclude=/run/* --exclude=/tmp/* --exclude=/mnt/* \
           --exclude=/media/* --exclude=/lost+found \
@@ -319,7 +319,7 @@
     executable: /bin/bash
     cmd: |
       T0=$(date +%s)
-      sudo /usr/local/sbin/bkp-pull-stream.bash push_projects >/dev/null
+      sudo -n /usr/local/sbin/bkp-pull-stream.bash push_projects >/dev/null
       RC=$?
       DUR=$(($(date +%s) - T0))
       printf 'EXTRES:%s:%s\n' "$RC" "$DUR"
@@ -395,7 +395,7 @@
             continue
           fi
 
-          ERR_OUT=$(rsync -rltR --inplace --delete --delete-excluded \
+          ERR_OUT=$(timeout "${EXT_RSYNC_TIMEOUT:-900}" rsync -rltR --inplace --delete --delete-excluded --timeout=120 \
             --no-owner --no-group --no-perms --chmod=D750,F640 \
             "${EXCL_ARGS[@]}" \
             -e "$SSH_CMD" \
@@ -606,7 +606,7 @@
       fi
       Q_INC=$(printf '%q' "$INC_F")
       T0=$(date +%s)
-      sudo /usr/local/sbin/bkp-pull-stream.bash full_img \
+      sudo -n /usr/local/sbin/bkp-pull-stream.bash full_img \
         | ssh $SSH_OPTS "$PVE_USER@$PVE_IP" "cat > $Q_INC"
       RC=$?
       if [ "$RC" -ne 0 ]

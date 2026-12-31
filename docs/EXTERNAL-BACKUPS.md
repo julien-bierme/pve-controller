@@ -1,6 +1,6 @@
 # Sauvegardes externes Zero-Transit (Contrôleur & VM externes)
 
-[← Accueil](README.md) | [Exploitation →](docs/OPERATIONS.md)
+[← Accueil](linux/pve-controller/README.md) | [Exploitation →](docs/OPERATIONS.md)
 
 Ce module étend le cycle `daily_maintenance.yml` pour sauvegarder le contrôleur Raspberry Pi et les serveurs externes (ex. VM cloud derrière WireGuard) directement sur le stockage ZFS BULK de `pve1`, sans fichier temporaire sur la source ni transit par le Raspberry Pi.
 

@@ -771,6 +771,7 @@ function FN_GERER_ETAT_JOB(ETAT_JOB)
 {
   var BANDEAU = document.getElementById("job-banner");
   var DIV_LIEN = document.getElementById("pending-web-open");
+  var BTN_STOP = document.getElementById("btn-stop-job");
   var LIEN_WEB = document.getElementById("pending-web-link");
 
   if (ETAT_JOB.running)
@@ -780,12 +781,15 @@ function FN_GERER_ETAT_JOB(ETAT_JOB)
     {
       BANDEAU.classList.remove("hidden");
     }
+    if (BTN_STOP) { BTN_STOP.classList.remove("hidden"); }
     FN_TEXTE("job-label", ETAT_JOB.label || "Opération en cours...");
     FN_TEXTE("job-elapsed", "(" + (ETAT_JOB.elapsed_sec || 0) + "s)");
     FN_PASTILLE("log-status-badge", "EN COURS", "pill-info");
     FN_CHARGER_LOGS();
     return;
   }
+
+  if (BTN_STOP) { BTN_STOP.classList.add("hidden"); }
 
   if (JOB_EN_COURS)
   {
@@ -887,6 +891,10 @@ function FN_ENVOYER_ACTION(CHARGE_JSON)
       {
         alert(DONNEES.error);
       }
+      else if (DONNEES.ok && DONNEES.message)
+      {
+        alert(DONNEES.message);
+      }
       FN_CHARGER_STATUT();
       FN_CHARGER_LOGS();
     })
@@ -912,6 +920,18 @@ document.addEventListener("DOMContentLoaded", function()
   {
     FN_ENVOYER_ACTION({action: "clear_locks"});
   });
+
+  var BTN_STOP_EL = document.getElementById("btn-stop-job");
+  if (BTN_STOP_EL)
+  {
+    BTN_STOP_EL.addEventListener("click", function()
+    {
+      if (confirm("Interrompre immediatement le job en cours (SIGTERM) ?"))
+      {
+        FN_ENVOYER_ACTION({action: "stop_job"});
+      }
+    });
+  }
 
   document.getElementById("btn-daily-maint").addEventListener("click", function()
   {

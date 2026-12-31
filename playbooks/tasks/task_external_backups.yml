@@ -1,7 +1,7 @@
 #
 # Auteur       : Julien Bierme
 # Fichier      : task_external_backups.yml
-# Description  : Orchestre les backups externes via delegate_to (zero sudo SSH).
+# Description  : Orchestre les sauvegardes externes via delegate_to BULK.
 #
 ################################################################################
 
@@ -17,47 +17,42 @@
     fail_msg: "Noeud stockage BULK {{ external_backups_storage_node }} hors ligne."
   when: external_backups_enabled | default(false) | bool
 
-- name: "ExtBackup - Horodatage unique du cycle de sauvegarde externe"
+- name: "ExtBackup - Lecture etat precedent state/external_backups_status.json"
   ansible.builtin.shell:
     executable: /bin/bash
     cmd: |
-      printf '%s|%s|%s\n' "$(date +%s)" "$(date +"%Y%m%d-%H%M")" "$(date -Iseconds)"
-  register: ext_bkp_time_raw
+      STAT_FILE="{{ controller_base_dir }}/state/external_backups_status.json"
+      if [ -s "$STAT_FILE" ] && jq -e . "$STAT_FILE" >/dev/null 2>&1
+      then
+        cat "$STAT_FILE"
+      else
+        echo '{"machines":{}}'
+      fi
+  register: ext_bkp_prev_raw
   changed_when: false
   when: external_backups_enabled | default(false) | bool
 
-- name: "ExtBackup - Lecture de l'etat precedent external_backups_status.json"
-  ansible.builtin.slurp:
-    src: "{{ controller_base_dir }}/state/external_backups_status.json"
-  register: ext_bkp_prev_slurp
-  failed_when: false
-  when: external_backups_enabled | default(false) | bool
-
-- name: "ExtBackup - Initialisation des variables de cycle"
+- name: "ExtBackup - Initialisation horodatage et etat consolide"
   ansible.builtin.set_fact:
-    ext_bkp_now_epoch: "{{ (ext_bkp_time_raw.stdout.split('|')[0]) | int }}"
-    ext_bkp_stamp: "{{ ext_bkp_time_raw.stdout.split('|')[1] }}"
-    ext_bkp_now_iso: "{{ ext_bkp_time_raw.stdout.split('|')[2] }}"
-    ext_bkp_prev_state: >-
-      {{
-        (ext_bkp_prev_slurp.content | b64decode | from_json)
-        if (ext_bkp_prev_slurp is defined
-            and ext_bkp_prev_slurp.content is defined
-            and (ext_bkp_prev_slurp.content | b64decode | trim) != '')
-        else {'machines': {}}
-      }}
+    ext_bkp_prev_state: "{{ ext_bkp_prev_raw.stdout | default('{\"machines\":{}}') | from_json }}"
+    ext_bkp_now_epoch: "{{ lookup('pipe', 'date +%s') | int }}"
+    ext_bkp_now_iso: "{{ lookup('pipe', 'date -Iseconds') }}"
+    ext_bkp_stamp: "{{ lookup('pipe', 'date +%Y%m%d-%H%M') }}"
     ext_bkp_machines_out: {}
   when: external_backups_enabled | default(false) | bool
 
-- name: "ExtBackup - Traitement sequentiel de chaque machine cible"
+- name: "ExtBackup - Execution ZFS, Projets et IMG par cible (delegate_to BULK)"
   ansible.builtin.include_tasks: task_external_backups_target.yml
   loop: "{{ external_backups_targets | default([]) }}"
   loop_control:
     loop_var: ext_target
+    label: "{{ ext_target.name }}"
   when: external_backups_enabled | default(false) | bool
 
 - name: "ExtBackup - Ecriture atomique de state/external_backups_status.json"
   ansible.builtin.copy:
+    dest: "{{ controller_base_dir }}/state/external_backups_status.json"
+    mode: "0600"
     content: |
       {{
         {
@@ -65,8 +60,6 @@
           'machines': ext_bkp_machines_out
         } | to_nice_json
       }}
-    dest: "{{ controller_base_dir }}/state/external_backups_status.json"
-    mode: "0600"
   when: external_backups_enabled | default(false) | bool
 
 # ---------------------------------------------------------------------------- #
