@@ -1,7 +1,7 @@
 #
 # Auteur       : Julien Bierme
 # Fichier      : check_ct_activity.yml
-# Description  : Sonde 7 d'activite applicative des CT LXC et VM QEMU Web.
+# Description  : Sonde 7 d'activite Web (Nginx, HTTPS) et Forgejo (CI + Git).
 #
 ################################################################################
 
@@ -52,11 +52,20 @@
 
       CHK_SSH="{{ item.checks.check_ssh_sessions | default(true) | lower }}"
       CHK_NGINX="{{ item.checks.check_nginx_recent_sec | default(0) }}"
+      CHK_HTTPS="{{ item.checks.check_https_established | default(false) | lower }}"
+      CHK_FORGEJO="{{ item.checks.check_forgejo | default(false) | lower }}"
+      FGJ_GRACE="{{ item.checks.forgejo_grace_sec | default(120) }}"
+      FGJ_LOG="{{ item.checks.forgejo_runner_log | default('/var/log/forgejo_runner/forgejo_runner.log') }}"
       CHK_KBPS="{{ item.checks.check_net_kbps_threshold | default(0) }}"
       IGNORE_NGX="{{ item.checks.ignore_nginx_patterns | default('__NONE__') }}"
+      IGNORE_IPS="{{ (item.checks.ignore_client_ips | default([])) | join(',') }}"
+      ALLOW_CIDRS="{{ (item.checks.allowed_web_cidrs | default([])) | join(',') }}"
       ADMIN_PROCS="{{ item.checks.check_admin_processes | default([]) | join('|') }}"
       EST_PORTS="{{ item.checks.check_established_ports | default([]) | join(' ') }}"
       CUSTOM_CMD="{{ item.checks.custom_busy_cmd | default('') }}"
+
+      [ -z "$IGNORE_IPS" ] && IGNORE_IPS="__NONE__"
+      [ -z "$ALLOW_CIDRS" ] && ALLOW_CIDRS="__NONE__"
 
       SINCE_ACT="{{ raw_since_action.stdout | default(9999) | trim }}"
       [ -z "$SINCE_ACT" ] && SINCE_ACT=9999
@@ -172,6 +181,7 @@
       fi
 
       NGX_RECENT=0
+      NGX_ACTORS=""
       if [ "$CHK_NGINX" -gt 0 ] 2>/dev/null
       then
         NGX_RAW=$(FN_RUN_IN_GUEST "
@@ -182,32 +192,61 @@
             MTIME=\$(stat -c %Y \"\$F\" 2>/dev/null || echo 0)
             if [ \$((NOW - MTIME)) -le $CHK_NGINX ]
             then
-              tail -n 100 \"\$F\"
+              tail -n 250 \"\$F\"
             fi
           done
         ")
         if [ -n "$NGX_RAW" ]
         then
-          # Filtrage par horodatage reel et exclusion des scans/erreurs cote hote PVE
-          NGX_RECENT=$(printf '%s\n' "$NGX_RAW" | python3 - "$CHK_NGINX" "$IGNORE_NGX" << 'PYEOF'
-      import re, sys, time
+          NGX_PARSED=$(printf '%s\n' "$NGX_RAW" | python3 - "$CHK_NGINX" "$IGNORE_NGX" "$IGNORE_IPS" "$ALLOW_CIDRS" << 'PYEOF'
+      import ipaddress, re, sys, time
       from datetime import datetime
 
       sys.stdin.reconfigure(errors="replace")
       WIN = int(sys.argv[1])
       IGN_PAT = sys.argv[2]
+      IGN_IPS_RAW = sys.argv[3]
+      ALLOW_CIDRS_RAW = sys.argv[4]
+
       IGN_RE = re.compile(IGN_PAT) if IGN_PAT and IGN_PAT != "__NONE__" else None
-      LINE_RE = re.compile(r'^(\S+)\s+\S+\s+\S+\s+\[([^\]]+)\]\s+"([^"]*)"\s+(\d{3})\b')
+      LINE_RE = re.compile(r'^(\S+)\s+\S+\s+(\S+)\s+\[([^\]]+)\]\s+"([^"]*)"\s+(\d{3})\b')
       IGNORE_CODES = {400, 403, 404, 405, 408, 414, 444, 499}
+
+      def parse_nets(raw):
+        out = []
+        for tok in raw.split(","):
+          tok = tok.strip()
+          if not tok or tok == "__NONE__":
+            continue
+          try:
+            out.append(ipaddress.ip_network(tok, strict=False))
+          except ValueError:
+            pass
+        return out
+
+      IGN_NETS = parse_nets("127.0.0.0/8,::1/128," + IGN_IPS_RAW)
+      ALLOW_NETS = parse_nets(ALLOW_CIDRS_RAW)
+
+      def norm_ip(ip_str):
+        try:
+          addr = ipaddress.ip_address(ip_str.strip("[]"))
+          if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
+            addr = addr.ipv4_mapped
+          return addr
+        except ValueError:
+          return None
+
       NOW = time.time()
       CNT = 0
+      ACTORS = []
 
       for LINE in sys.stdin:
         MATCH = LINE_RE.match(LINE)
         if not MATCH:
           continue
-        IP, TS_STR, _REQ, CODE_STR = MATCH.groups()
-        if IP in ("127.0.0.1", "::1"):
+        IP_STR, USER, TS_STR, _REQ, CODE_STR = MATCH.groups()
+        ADDR = norm_ip(IP_STR)
+        if ADDR is None or any(ADDR in n for n in IGN_NETS):
           continue
         if int(CODE_STR) in IGNORE_CODES:
           continue
@@ -219,13 +258,116 @@
           continue
         if IGN_RE and IGN_RE.search(LINE):
           continue
+        # Accepte les clients dans ALLOW_NETS ou authentifies SSOwat (USER != '-')
+        if ALLOW_NETS and (not any(ADDR in n for n in ALLOW_NETS)) and USER == "-":
+          continue
         CNT += 1
+        TAG = (USER + "@" + str(ADDR)) if USER != "-" else str(ADDR)
+        if TAG not in ACTORS and len(ACTORS) < 3:
+          ACTORS.append(TAG)
 
-      print(CNT)
+      print(str(CNT) + "|" + ",".join(ACTORS))
       PYEOF
           )
+          NGX_RECENT=$(printf '%s' "$NGX_PARSED" | cut -d'|' -f1)
+          NGX_ACTORS=$(printf '%s' "$NGX_PARSED" | cut -d'|' -f2)
         fi
         [ -z "$NGX_RECENT" ] && NGX_RECENT=0
+      fi
+
+      # Couvre aussi les apps avec access_log off (Roundcube, Nextcloud, WebSockets)
+      HTTPS_CONNS=0
+      HTTPS_PEERS=""
+      if [ "$CHK_HTTPS" = "true" ]
+      then
+        SS_RAW=$(FN_RUN_IN_GUEST "ss -tnH state established '( sport = :$WEB_PORT )'")
+        if [ -n "$SS_RAW" ]
+        then
+          HTTPS_PARSED=$(printf '%s\n' "$SS_RAW" | python3 - "$IGNORE_IPS" "$ALLOW_CIDRS" << 'PYHTTPS'
+      import ipaddress, sys
+
+      IGN_IPS_RAW = sys.argv[1]
+      ALLOW_CIDRS_RAW = sys.argv[2]
+
+      def parse_nets(raw):
+        out = []
+        for tok in raw.split(","):
+          tok = tok.strip()
+          if not tok or tok == "__NONE__":
+            continue
+          try:
+            out.append(ipaddress.ip_network(tok, strict=False))
+          except ValueError:
+            pass
+        return out
+
+      IGN_NETS = parse_nets("127.0.0.0/8,::1/128," + IGN_IPS_RAW)
+      ALLOW_NETS = parse_nets(ALLOW_CIDRS_RAW)
+
+      def extract_addr(peer):
+        peer = peer.strip()
+        if peer.startswith("["):
+          ip_s = peer.split("]", 1)[0].lstrip("[")
+        else:
+          ip_s = peer.rsplit(":", 1)[0]
+        try:
+          addr = ipaddress.ip_address(ip_s)
+          if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
+            addr = addr.ipv4_mapped
+          return addr
+        except ValueError:
+          return None
+
+      PEERS = []
+      CNT = 0
+      for line in sys.stdin:
+        cols = line.split()
+        if len(cols) < 4:
+          continue
+        addr = extract_addr(cols[3])
+        if addr is None or any(addr in n for n in IGN_NETS):
+          continue
+        if ALLOW_NETS and not any(addr in n for n in ALLOW_NETS):
+          continue
+        CNT += 1
+        s_ip = str(addr)
+        if s_ip not in PEERS and len(PEERS) < 3:
+          PEERS.append(s_ip)
+
+      print(str(CNT) + "|" + ",".join(PEERS))
+      PYHTTPS
+          )
+          HTTPS_CONNS=$(printf '%s' "$HTTPS_PARSED" | cut -d'|' -f1)
+          HTTPS_PEERS=$(printf '%s' "$HTTPS_PARSED" | cut -d'|' -f2)
+        fi
+        [ -z "$HTTPS_CONNS" ] && HTTPS_CONNS=0
+      fi
+
+      # Detection Forgejo : jobs CI Actions actifs, fenetre de grace CI et Git push/pull
+      FGJ_CI_PROCS=""
+      FGJ_CI_RECENT=0
+      FGJ_GIT_PROCS=""
+      if [ "$CHK_FORGEJO" = "true" ]
+      then
+        FGJ_CI_PROCS=$(FN_RUN_IN_GUEST "ps -u forgejo_runner -o comm= 2>/dev/null | grep -vx 'forgejo-runner' | sort -u | tr '\n' ',' | sed 's/,$//'")
+        FGJ_GIT_PROCS=$(FN_RUN_IN_GUEST "ps -eo comm=,args= 2>/dev/null | awk '\$1 ~ /^(git-upload-pack|git-receive-pack|git-pack-objects|git-http-backend)$/ || (\$1 == \"forgejo\" && \$0 ~ / serv /) {print \$1}' | sort -u | tr '\n' ',' | sed 's/,$//'")
+        if [ "$FGJ_GRACE" -gt 0 ] 2>/dev/null
+        then
+          FGJ_CI_RECENT=$(FN_RUN_IN_GUEST "
+            if [ -f '$FGJ_LOG' ]
+            then
+              NOW=\$(date +%s)
+              MTIME=\$(stat -c %Y '$FGJ_LOG' 2>/dev/null || echo 0)
+              if [ \$((NOW - MTIME)) -le $FGJ_GRACE ] && tail -n 10 '$FGJ_LOG' 2>/dev/null | grep -q 'task '
+              then
+                echo 1
+                exit 0
+              fi
+            fi
+            echo 0
+          ")
+          [ -z "$FGJ_CI_RECENT" ] && FGJ_CI_RECENT=0
+        fi
       fi
 
       PORT_CONNS=0
@@ -233,7 +375,7 @@
       then
         for P in $EST_PORTS
         do
-          C=$(FN_RUN_IN_GUEST "ss -tn state established '( sport = :$P )' | tail -n +2 | wc -l")
+          C=$(FN_RUN_IN_GUEST "ss -tnH state established '( sport = :$P )' | wc -l")
           [ -z "$C" ] && C=0
           PORT_CONNS=$((PORT_CONNS + C))
         done
@@ -264,6 +406,13 @@
         --arg procs "$BUSY_PROCS" \
         --argjson kbps "$NET_KBPS" \
         --argjson ngx "$NGX_RECENT" \
+        --arg ngx_actors "$NGX_ACTORS" \
+        --argjson https_c "$HTTPS_CONNS" \
+        --arg https_p "$HTTPS_PEERS" \
+        --arg fgj_ci "$FGJ_CI_PROCS" \
+        --argjson fgj_rec "$FGJ_CI_RECENT" \
+        --argjson fgj_gr "$FGJ_GRACE" \
+        --arg fgj_git "$FGJ_GIT_PROCS" \
         --argjson pconns "$PORT_CONNS" \
         --argjson cbusy "$CUSTOM_BUSY" \
         --argjson min_up "$MIN_UP" \
@@ -274,8 +423,12 @@
         [
           (if $ssh > 0 then ($ssh|tostring) + " session(s) SSH (" + $label + ")" else empty end),
           (if ($procs | length) > 0 then "Op. admin en cours (" + $procs + ")" else empty end),
+          (if ($fgj_ci | length) > 0 then "Forgejo CI en cours (" + $fgj_ci + ")" else empty end),
+          (if ($fgj_ci | length) == 0 and $fgj_rec > 0 then "Forgejo CI recent (< " + ($fgj_gr|tostring) + "s)" else empty end),
+          (if ($fgj_git | length) > 0 then "Forgejo Git actif (" + $fgj_git + ")" else empty end),
           (if ($max_kbps > 0 and $kbps >= $max_kbps) then "Trafic reseau/Syncthing actif (" + ($kbps|tostring) + " KB/s >= " + ($max_kbps|tostring) + " KB/s)" else empty end),
-          (if ($ngx_win > 0 and $ngx > 0) then "Activite Web Nginx recente (< " + ($ngx_win|tostring) + "s)" else empty end),
+          (if ($ngx_win > 0 and $ngx > 0) then "Activite Web Nginx recente (" + (if ($ngx_actors | length) > 0 then $ngx_actors + ", " else "" end) + "< " + ($ngx_win|tostring) + "s)" else empty end),
+          (if $https_c > 0 then ($https_c|tostring) + " session(s) HTTPS active(s) (:" + ($port|tostring) + (if ($https_p | length) > 0 then " -> " + $https_p else "" end) + ")" else empty end),
           (if $pconns > 0 then ($pconns|tostring) + " connexion(s) active(s)" else empty end),
           (if $cbusy > 0 then "Sonde personnalisee active" else empty end),
           (if $up < $min_up then "Uptime " + $label + " recent (" + ($up|tostring) + "s < " + ($min_up|tostring) + "s)" else empty end),

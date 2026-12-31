@@ -1,21 +1,40 @@
+#
+# Auteur       : Julien Bierme
+# Fichier      : web_guests.yml.defaults
+# Description  : Modele anonymise des CT/VM Web surveilles par la Sonde 7.
+#
+################################################################################
+
+# ------------------------------------ #
+#    DEBUT   web_guests.yml.defaults   #
+# ------------------------------------ #
+
 ---
-# Inventaire declaratif des CT/VM Web (Acces rapide + Sonde Idle)
-# Exemple pour un cloud prive
 monitored_web_guests:
   - vmid: 100
-    name: "NOM_CT"
-    description: "Nextcloud, Vaultwarden, Syncthing"
+    name: "YunoHost"
+    description: "Nextcloud, Vaultwarden, Syncthing, Forgejo"
     type: "lxc"
-    ip: "192.168.V.1"
-    web_url: "https://exemple.net"
+    ip: "198.18.20.1"
+    web_url: "https://apps.acme-lab.example"
     web_port: 443
     default_node: "pve1"
     auto_stop_when_idle: true
     min_uptime_sec: 900
     checks:
       check_ssh_sessions: true
-      check_nginx_recent_sec: 300
+      check_nginx_recent_sec: 600
+      check_https_established: true
+      check_forgejo: true
+      forgejo_grace_sec: 120
+      forgejo_runner_log: "/var/log/forgejo_runner/forgejo_runner.log"
       check_net_kbps_threshold: 20
+      ignore_client_ips:
+        - "198.18.10.5"
+        - "198.18.10.1"
+        - "198.18.10.2"
+      allowed_web_cidrs:
+        - "198.18.0.0/15"
       check_established_ports: []
       check_admin_processes:
         - "apt"
@@ -29,5 +48,9 @@ monitored_web_guests:
         - "borg"
         - "restic"
         - "mysqldump"
-      ignore_nginx_patterns: "(/index\\.php/204|/status\\.php|/cron\\.php|favicon\\.ico|/robots\\.txt)"
+      ignore_nginx_patterns: "(/index\\.php/204|/status\\.php|/cron\\.php|/ocs/v2\\.php/apps/notifications|favicon\\.(ico|png)|/robots\\.txt)"
       custom_busy_cmd: ""
+
+# ---------------------------------------------------------------------------- #
+#                                    FIN                                       #
+# ---------------------------------------------------------------------------- #

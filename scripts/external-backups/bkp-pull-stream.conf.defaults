@@ -10,10 +10,19 @@
 # ------------------------------------ #
 
 DISQUE_SYSTEME="/dev/sda"
+
+# Source des chemins projets : "deploy_map" (SSOT CSV) ou "conf" (liste manuelle)
+SOURCE_CHEMINS_PROJETS="conf"
+DEPLOY_MAP_FILE="/opt/infra-ops/deployments/deploy-map.csv"
+DEPLOY_MAP_MACHINE="ctrl-hq-01"
+CHEMINS_PROJETS_EXTRA="/etc/ssl/pve-controller /etc/corosync/qnetd"
+
+# Liste manuelle (utilisee si SOURCE_CHEMINS_PROJETS="conf" ou en repli auto)
 CHEMINS_PROJETS="/etc/nginx /etc/letsencrypt /etc/wireguard /var/www"
-EXCLUSIONS_PROJETS="*.tmp */SAUVEGARDES_1MOIS"
+EXCLUSIONS_PROJETS="*.tmp state/*.lock */SAUVEGARDES_1MOIS"
 EXCLUSIONS_RSYNC="/proc/* /sys/* /dev/* /run/* /tmp/* /mnt/* /media/* /lost+found /var/cache/apt/archives/* /var/tmp/*"
 NIVEAU_GZIP="1"
+RSYNC_IO_TIMEOUT="120"
 EXEC_FSTRIM="false"
 BIN_RRSYNC="/usr/bin/rrsync"
 
@@ -21,7 +30,6 @@ BIN_RRSYNC="/usr/bin/rrsync"
 USER_SSH_LOCAL=""
 DEST_RSYNC_SSH=""
 DEST_RSYNC_DIR=""
-
 DEST_PROJ_DIR=""
 
 # ---------------------------------------------------------------------------- #

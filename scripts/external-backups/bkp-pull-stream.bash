@@ -2,9 +2,10 @@
 #
 # Auteur       : Julien Bierme
 # Fichier      : bkp-pull-stream.bash
-# Description  : Flux lecture seule projects, full_img, rrsync, push_rsync et push_projects.
-# Usage        : bkp-pull-stream.bash [-h] [-v] [projects|full_img|push_rsync|push_projects]
-# Dependances  : bash, tar, dd, gzip, rsync, sync, readlink, dirname
+# Description  : Flux lecture seule et push rsync/projets (deploy-map ou conf).
+# Usage        : bkp-pull-stream.bash [-h] [-v] [--print-paths]
+#                [projects|full_img|push_rsync|push_projects]
+# Dependances  : bash, tar, dd, gzip, rsync, sync, awk, sort, readlink, dirname
 #
 ################################################################################
 
@@ -28,7 +29,7 @@ fi
 # ---------------------------------------------------------------------------- #
 
 NOM_SCRIPT="bkp-pull-stream"
-VERSION_SCRIPT="3.1.0"
+VERSION_SCRIPT="3.2.0"
 
 # Codes retour conformes a sysexits.h
 EX_OK=0
@@ -37,14 +38,23 @@ EX_NOINPUT=66
 EX_UNAVAILABLE=69
 EX_IOERR=74
 
+SOURCE_CHEMINS_PROJETS="${SOURCE_CHEMINS_PROJETS:-conf}"
+DEPLOY_MAP_FILE="${DEPLOY_MAP_FILE:-}"
+DEPLOY_MAP_MACHINE="${DEPLOY_MAP_MACHINE:-}"
+CHEMINS_PROJETS_EXTRA="${CHEMINS_PROJETS_EXTRA:-}"
+RSYNC_IO_TIMEOUT="${RSYNC_IO_TIMEOUT:-120}"
+NIVEAU_GZIP="${NIVEAU_GZIP:-1}"
+
 ARG=""
 MODE_FLUX=""
 CHEMIN=""
+LISTE_BRUTE=""
 LISTE_EXISTANTS=""
 MOTIF=""
 OPTS_EXCL=""
 CMD_COMP="gzip"
 CODE_RSYNC=0
+LISTE_MAP=""
 
 # ---------------------------------------------------------------------------- #
 # Fonctions                                                                    #
@@ -57,7 +67,9 @@ CODE_RSYNC=0
 # @example FN_AIDE
 FN_AIDE()
 {
-  echo "Usage : $NOM_SCRIPT [-h] [-v] <projects|full_img|push_rsync|push_projects>"
+  echo "Usage : $NOM_SCRIPT [-h] [-v] [--print-paths] <MODE>"
+  echo "  Modes : projects | full_img | push_rsync | push_projects"
+  echo "  --print-paths  Affiche les chemins projets resolus (deploy_map/conf)."
   echo "  -h, --help     Affiche cette aide."
   echo "  -v, --version  Affiche la version du script."
 }
@@ -89,6 +101,66 @@ FN_DETECTER_COMPRESSEUR()
   fi
 }
 
+# @description Resout la liste des chemins projets depuis deploy-map ou .conf.
+# @arg Aucun.
+# @stdout Aucun (remplit LISTE_BRUTE).
+# @exitcode 0 Toujours.
+# @example FN_RESOUDRE_CHEMINS_PROJETS
+FN_RESOUDRE_CHEMINS_PROJETS()
+{
+  LISTE_BRUTE=""
+  LISTE_MAP=""
+
+  if [ "$SOURCE_CHEMINS_PROJETS" = "deploy_map" ] \
+    && [ -n "$DEPLOY_MAP_FILE" ] \
+    && [ -r "$DEPLOY_MAP_FILE" ] \
+    && [ -n "$DEPLOY_MAP_MACHINE" ]
+  then
+    # Extrait colonne 5 (chemin_cible) des lignes actives pour la machine
+    LISTE_MAP=$(awk -F';' -v mach="$DEPLOY_MAP_MACHINE" '
+      NR > 1 && $2 == mach && tolower($9) == "true" && $5 != "" {
+        print $5
+      }
+    ' "$DEPLOY_MAP_FILE" | sort -u)
+  fi
+
+  if [ -n "$LISTE_MAP" ]
+  then
+    LISTE_BRUTE="$LISTE_MAP"
+    if [ -n "$CHEMINS_PROJETS_EXTRA" ]
+    then
+      LISTE_BRUTE="$LISTE_BRUTE $CHEMINS_PROJETS_EXTRA"
+    fi
+  else
+    # Repli automatique ou mode conf explicite
+    LISTE_BRUTE="$CHEMINS_PROJETS"
+  fi
+}
+
+# @description Filtre LISTE_BRUTE pour ne garder que les chemins existants.
+# @arg $1 string Mode "relatif" (sans / initial) ou "absolu".
+# @stdout Aucun (remplit LISTE_EXISTANTS).
+# @exitcode 0 Toujours.
+# @example FN_COLLECTER_EXISTANTS "absolu"
+FN_COLLECTER_EXISTANTS()
+{
+  LISTE_EXISTANTS=""
+  FN_RESOUDRE_CHEMINS_PROJETS
+
+  for CHEMIN in $LISTE_BRUTE
+  do
+    if [ -e "$CHEMIN" ]
+    then
+      if [ "$1" = "relatif" ]
+      then
+        LISTE_EXISTANTS="$LISTE_EXISTANTS ${CHEMIN#/}"
+      else
+        LISTE_EXISTANTS="$LISTE_EXISTANTS $CHEMIN"
+      fi
+    fi
+  done
+}
+
 # @description Diffuse l'archive tar.gz des dossiers projets configurables.
 # @arg Aucun.
 # @stdout Flux binaire tar.gz.
@@ -96,14 +168,7 @@ FN_DETECTER_COMPRESSEUR()
 # @example FN_FLUX_PROJETS
 FN_FLUX_PROJETS()
 {
-  LISTE_EXISTANTS=""
-  for CHEMIN in $CHEMINS_PROJETS
-  do
-    if [ -e "$CHEMIN" ]
-    then
-      LISTE_EXISTANTS="$LISTE_EXISTANTS ${CHEMIN#/}"
-    fi
-  done
+  FN_COLLECTER_EXISTANTS "relatif"
 
   if [ -z "$LISTE_EXISTANTS" ]
   then
@@ -181,8 +246,8 @@ FN_PUSH_RSYNC()
   done
 
   sync
-  rsync -aAX --inplace --numeric-ids --delete --stats \
-    $OPTS_EXCL \
+  rsync -aAX --inplace --numeric-ids --delete --timeout="$RSYNC_IO_TIMEOUT" \
+    --stats $OPTS_EXCL \
     --rsync-path="sudo /usr/bin/rsync" \
     -e "sudo -u $USER_SSH_LOCAL ssh -o BatchMode=yes -o ConnectTimeout=20 -o ServerAliveInterval=30 -o ServerAliveCountMax=3" \
     / "$DEST_RSYNC_SSH:$DEST_RSYNC_DIR/"
@@ -208,14 +273,7 @@ FN_PUSH_PROJECTS()
     FN_ANOMALIE $EX_NOINPUT "Destination push_projects non configuree."
   fi
 
-  LISTE_EXISTANTS=""
-  for CHEMIN in $CHEMINS_PROJETS
-  do
-    if [ -e "$CHEMIN" ]
-    then
-      LISTE_EXISTANTS="$LISTE_EXISTANTS $CHEMIN"
-    fi
-  done
+  FN_COLLECTER_EXISTANTS "absolu"
 
   if [ -z "$LISTE_EXISTANTS" ]
   then
@@ -230,7 +288,8 @@ FN_PUSH_PROJECTS()
   done
 
   # -s (--protect-args) preserve les espaces dans DEST_PROJ_DIR cote serveur
-  rsync -rltRs --inplace --delete --delete-excluded --stats \
+  rsync -rltRs --inplace --delete --delete-excluded \
+    --timeout="$RSYNC_IO_TIMEOUT" --stats \
     --no-owner --no-group --no-perms --chmod=D750,F640 \
     $OPTS_EXCL \
     --rsync-path="sudo /usr/bin/rsync" \
@@ -262,12 +321,28 @@ do
     echo "$NOM_SCRIPT version $VERSION_SCRIPT"
     exit $EX_OK
   fi
+  if [ "$ARG" = "--print-paths" ]
+  then
+    MODE_FLUX="print_paths"
+    continue
+  fi
   MODE_FLUX="$ARG"
 done
 
 if [ ! -f "$FICHIER_CONF" ]
 then
   FN_ANOMALIE $EX_NOINPUT "Configuration introuvable : $FICHIER_CONF"
+fi
+
+if [ "$MODE_FLUX" = "print_paths" ] && [ -z "$SSH_ORIGINAL_COMMAND" ]
+then
+  FN_RESOUDRE_CHEMINS_PROJETS
+  echo "SOURCE_MODE=$SOURCE_CHEMINS_PROJETS"
+  for CHEMIN in $LISTE_BRUTE
+  do
+    echo "$CHEMIN"
+  done
+  exit $EX_OK
 fi
 
 if [ -z "$MODE_FLUX" ] && [ -n "$SSH_ORIGINAL_COMMAND" ]

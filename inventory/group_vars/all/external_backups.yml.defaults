@@ -14,6 +14,7 @@ external_backups_enabled: false
 external_backups_storage_node: "pve1"
 external_backups_base_dir: "/zfs-hdd-bulk/chemin/Backups"
 external_backups_chown: "auto"
+external_backups_deploy_map_file: "/opt/infra-ops/deployments/deploy-map.csv"
 external_backups_zfs_staging_pool: "zfs-hdd-bulk/pbs-staging"
 external_backups_ssh_key_on_pve: "/root/.ssh/id_ed25519_bkp_pull"
 external_backups_max_age_days: 7
@@ -25,6 +26,8 @@ external_backups_targets:
   - id: "controller_pi"
     name: "Controller-Pi"
     method: "local_push"
+    projects_source: "deploy_map"
+    deploy_map_machine: "ctrl-hq-01"
     dest_dir_total: "Controller-Pi/Backup Totale"
     dest_dir_projects: "Controller-Pi/Fichiers Projets"
     zfs_dataset: "zfs-hdd-bulk/pbs-staging/controller_pi"
@@ -56,9 +59,14 @@ external_backups_targets:
   - id: "vps_externe_01"
     name: "VPS-Externe-01"
     method: "remote_pull"
-    ssh_host: "198.18.120.10"
+    ssh_host: "198.18.99.10"
     ssh_port: 22
     ssh_user: "bkp-pull"
+    projects_source: "deploy_map"
+    deploy_map_machine: "vps-externe-01"
+    projects_extra_paths:
+      - "etc/letsencrypt"
+      - "var/www"
     dest_dir_total: "VPS-Externe-01/Backup Totale"
     dest_dir_projects: "VPS-Externe-01/Fichiers Projets"
     zfs_dataset: "zfs-hdd-bulk/pbs-staging/vps_externe_01"

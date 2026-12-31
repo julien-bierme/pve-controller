@@ -345,6 +345,48 @@
     - ext_target.method == 'local_push'
     - not (ext_proj_mkdir_raw.failed | default(false))
 
+- name: "ExtBackup ({{ ext_target.name }}) - Resolution dynamique chemins Projets (deploy_map ou conf)"
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      SRC_MODE="{{ ext_target.projects_source | default('conf') }}"
+      DM_FILE="{{ external_backups_deploy_map_file | default('/opt/infra-ops/deployments/deploy-map.csv') }}"
+      DM_MACH="{{ ext_target.deploy_map_machine | default('') }}"
+      EXTRA_STR="{{ (ext_target.projects_extra_paths | default([])) | join('|') }}"
+      MANUAL_STR="{{ (ext_target.projects_paths | default([])) | join('|') }}"
+      OUT_LIST=""
+
+      if [ "$SRC_MODE" = "deploy_map" ] && [ -r "$DM_FILE" ] && [ -n "$DM_MACH" ]
+      then
+        MAP_LIST=$(awk -F';' -v m="$DM_MACH" '
+          NR > 1 && $2 == m && tolower($9) == "true" && $5 != "" {
+            p = $5
+            sub(/^\//, "", p)
+            print p
+          }
+        ' "$DM_FILE")
+        if [ -n "$MAP_LIST" ]
+        then
+          OUT_LIST="$MAP_LIST"
+          if [ -n "$EXTRA_STR" ]
+          then
+            OUT_LIST=$(printf '%s\n%s\n' "$OUT_LIST" "$(printf '%s' "$EXTRA_STR" | tr '|' '\n')")
+          fi
+        fi
+      fi
+
+      if [ -z "$OUT_LIST" ]
+      then
+        OUT_LIST=$(printf '%s' "$MANUAL_STR" | tr '|' '\n')
+      fi
+
+      printf '%s\n' "$OUT_LIST" | sed 's|^/||' | awk 'NF' | sort -u | paste -sd '|' -
+  register: ext_proj_paths_resolved_raw
+  changed_when: false
+  when:
+    - ext_due_proj | bool
+    - ext_target.method == 'remote_pull'
+
 - name: "ExtBackup ({{ ext_target.name }}) - Projets pull/verify/chown sur BULK"
   ansible.builtin.shell:
     executable: /bin/bash
@@ -354,7 +396,7 @@
       BASE_REF="{{ external_backups_base_dir }}"
       DEST_D="$BASE_REF/{{ ext_target.dest_dir_projects }}"
       SENT_PROJ="{{ ext_target.sentinel_projects | default('') }}"
-      PATHS_STR="{{ (ext_target.projects_paths | default([])) | join('|') }}"
+      PATHS_STR="{{ ext_proj_paths_resolved_raw.stdout | default((ext_target.projects_paths | default([])) | join('|'), true) | trim }}"
       EXCL_STR="{{ (ext_target.projects_excludes | default([])) | join('|') }}"
       OWN_CONF="{{ external_backups_chown | default('auto') }}"
       SSH_KEY="{{ external_backups_ssh_key_on_pve }}"
