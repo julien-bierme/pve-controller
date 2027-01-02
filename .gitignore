@@ -9,13 +9,20 @@
 # Etat runtime, journaux et cle d'authentification Web
 state/
 
-# Inventaires et variables specifiques/confidentielles (utiliser les .defaults)
+# Inventaires, configurations locales et coffres Vault (utiliser les .defaults / .example)
 inventory/hosts.yml
 inventory/security_hosts.yml
 inventory/group_vars/all/main.yml
 inventory/group_vars/all/web_guests.yml
 inventory/group_vars/all/ceph.yml
 inventory/group_vars/all/external_backups.yml
+inventory/group_vars/all/vault.yml
+inventory/host_vars/*/vault.yml
+scripts/*.conf
+scripts/external-backups/bkp-pull-stream.conf
+
+# Assets prives de demo
+demo/favicon.png
 
 # Certificats, cles privees et cache Python/Ansible
 *.key
@@ -25,10 +32,3 @@ inventory/group_vars/all/external_backups.yml
 __pycache__/
 *.pyc
 *.retry
-state/external_backups_status.json
-scripts/external-backups/bkp-pull-stream.conf
-
-# Configurations locales generees par le role Ansible pve_controller
-scripts/*.conf
-inventory/group_vars/all/vault.yml
-inventory/host_vars/

@@ -1,15 +1,17 @@
 #
 # Auteur       : Julien Bierme
-# Fichier      : 02_ansible_bkp.sudoers.example
-# Description  : Regle sudoers minimale pour les flux de backup du controleur.
+# Fichier      : pull_ansible_bkp_pve1.sudoers.example
+# Description  : Droits rsync cibles sur le noeud PVE de stockage (local_push).
 #
 ################################################################################
 
 # ------------------------------------ #
-#    DEBUT      02_ansible_bkp.sudoers #
+#    DEBUT   pull_ansible_bkp_pve1     #
 # ------------------------------------ #
 
-ansible ALL=(root) NOPASSWD: /usr/local/sbin/bkp-pull-stream.bash projects, /usr/local/sbin/bkp-pull-stream.bash full_img, /usr/local/sbin/bkp-pull-stream.bash push_rsync, /usr/local/sbin/bkp-pull-stream.bash push_projects
+# IMPORTANT : installer sous /etc/sudoers.d/pull_ansible_bkp (apres 'ansible'
+# en ordre ASCII) sur le noeud Proxmox recevant les sauvegardes externes.
+ansible ALL=(root) NOPASSWD: /usr/bin/rsync --server *
 
 # ---------------------------------------------------------------------------- #
 #                                    FIN                                       #

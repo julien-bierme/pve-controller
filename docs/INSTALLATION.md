@@ -1,56 +1,65 @@
-# Installation pas à pas
+# Installation complète pas à pas (de A à Z)
 
-[← Modes & Ceph](MODES.md) | [Sécurité →](SECURITY.md)
+[← Modes, Idle & Ceph](MODES.md) | [Sauvegardes externes →](EXTERNAL-BACKUPS.md)
 
-Les exemples utilisent les adresses fictives **RFC 2544** suivantes : `pve1` (`198.18.10.1`), `pve2` (`198.18.10.2`), contrôleur (`198.18.10.254`).
+Toutes les adresses d'exemple suivent la plage RFC 2544 :
+* **`pve1` :** `198.18.10.1` (`02:00:00:00:01:01`)
+* **`pve2` :** `198.18.10.2` (`02:00:00:00:01:02`)
+* **Contrôleur (`ctrl-hq-01`) :** `198.18.10.5`
+* **Réseau admin / VPN autorisé :** `198.18.0.0/15`
 
-## 1. Prérequis sur les nœuds Proxmox (`pve1` et `pve2`)
+---
 
-Les deux nœuds doivent déjà former un cluster Proxmox VE fonctionnel, sur la **même version majeure/mineure** de Proxmox (et de Ceph si utilisé).
+## Parcours rapide (Résumé en 5 étapes)
 
-### A. Paquets et utilisateur d'orchestration `ansible`
+1. **Préparer `pve1` et `pve2` :** paquets, compte `ansible`, règle `sudoers` + token API Proxmox + tags `home-pve1`/`home-pve2`.
+2. **Préparer le contrôleur (`ctrl-hq-01`) :** paquets, compte `ansible`, clé SSH Ed25519, `pvecm qdevice setup 198.18.10.5`.
+3. **Cloner et lancer l'assistant interactif :**
+   ```bash
+   sudo -iu ansible
+   git clone <URL_DEPOT> /home/ansible/pve-controller
+   cd /home/ansible/pve-controller
+   ./scripts/install_wizard.bash
+   ```
+4. **Créer les coffres `ansible-vault`**, installer les unités `systemd` + Nginx HTTPS.
+5. **Valider les 10 sondes (`probe_cluster.bash`)** et enrôler le navigateur sur `https://198.18.10.5/login?key=...`.
 
-Sur chaque nœud Proxmox (`pve1` et `pve2`, en `root`) :
+Les sections suivantes détaillent chaque commande exacte sans aucune zone d'ombre.
+
+---
+
+## Étape 1 — Préparer les 2 nœuds Proxmox (`pve1` et `pve2`)
+
+Les deux nœuds doivent déjà former un cluster Proxmox VE fonctionnel sur la même version majeure/mineure.
+
+### 1.1 Paquets, compte `ansible` et `sudoers` durci (sur `pve1` ET `pve2`, en `root`)
 
 ```bash
-apt update && apt install -y jq hdparm corosync-qdevice rsync pigz
+apt update && apt install -y jq hdparm corosync-qdevice sudo
 
 useradd -m -s /bin/bash ansible
-mkdir -p /home/ansible/.ssh
+passwd ansible   # Definir un mot de passe unique fort par noeud (stocke dans Vault)
+
+mkdir -p /home/ansible/.ssh /var/log/sudo-io
 chmod 700 /home/ansible/.ssh
+chmod 750 /var/log/sudo-io
 chown -R ansible:ansible /home/ansible/.ssh
 ```
 
-Choisir ensuite l'un des deux modes `sudo` ci-dessous (attention : le fichier dans `/etc/sudoers.d/` ne doit contenir **aucun point** dans son nom, sinon `sudo` l'ignore) :
+Créer `/etc/sudoers.d/ansible` (moindre privilège avec audit `sudo-io`, **aucun point dans le nom de fichier**) :
 
-#### Option 1 — Mise en route rapide (lab isolé)
 ```bash
-echo "ansible ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/01_ansible
-chmod 440 /etc/sudoers.d/01_ansible
-visudo -cf /etc/sudoers.d/01_ansible
+cat << 'EOF' > /etc/sudoers.d/ansible
+Defaults:ansible log_input, log_output, syslog=authpriv, timestamp_timeout=0
+ansible ALL=(ALL:ALL) ALL
+EOF
+chmod 440 /etc/sudoers.d/ansible
+visudo -cf /etc/sudoers.d/ansible
 ```
 
-#### Option 2 — Posture Zero-Trust recommandée (Zero `NOPASSWD: ALL` + `ansible-vault` + audit `sudo-io`)
-1. Définir un mot de passe aléatoire unique (36 caractères) pour `ansible` sur **chaque** nœud (`passwd ansible` — ne jamais utiliser `passwd -l` qui empêcherait `sudo`).
-2. Configurer `/etc/sudoers.d/ansible` sans `NOPASSWD` et avec `timestamp_timeout=0` :
-   ```bash
-   cat << 'EOF' > /etc/sudoers.d/ansible
-   Defaults:ansible log_input, log_output
-   Defaults:ansible syslog=authpriv
-   Defaults:ansible timestamp_timeout=0
-   ansible ALL=(ALL:ALL) ALL
-   EOF
-   chmod 0440 /etc/sudoers.d/ansible
-   visudo -cf /etc/sudoers.d/ansible
-   ```
-3. *(Uniquement sur le nœud de stockage ZFS BULK si `external_backups_enabled: true` en mode `local_push`)* : autoriser uniquement la réception `rsync` sans shell :
-   ```bash
-   echo "ansible ALL=(root) NOPASSWD: /usr/bin/rsync --server *" > /etc/sudoers.d/02_ansible_bkp
-   chmod 0440 /etc/sudoers.d/02_ansible_bkp
-   visudo -cf /etc/sudoers.d/02_ansible_bkp
-   ```
+*(Option sans Vault uniquement en lab isolé : remplacer la ligne par `ansible ALL=(ALL) NOPASSWD: ALL`.)*
 
-### B. Token API Proxmox (sur `pve1` uniquement, répliqué via `/etc/pve`)
+### 1.2 Token API Proxmox (sur `pve1` uniquement, répliqué via `/etc/pve`)
 
 ```bash
 pveum user add ansible@pam --comment "Orchestrateur pve-controller"
@@ -58,224 +67,233 @@ pveum aclmod / -user ansible@pam -role Administrator
 pveum user token add ansible@pam controller-token --privsep 0
 ```
 
-Conserver la valeur UUID affichée (elle n'est visible qu'une seule fois).
+Noter immédiatement la valeur UUID affichée (non récupérable ensuite).
 
-### C. Tags Proxmox et Wake-on-LAN
+### 1.3 Tags Proxmox et Wake-on-LAN
 
-1. Dans le BIOS/UEFI de chaque serveur, activer **Wake-on-LAN** et vérifier côté Linux que `ethtool <iface>` affiche `Wake-on: g`.
-2. Sur chaque CT/VM du cluster, ajouter le tag `home-pve1` ou `home-pve2` correspondant à son nœud nominal, et configurer `Start at boot` (`onboot`) ainsi que l'ordre de démarrage (`startup: order=...`).
+1. Dans le BIOS/UEFI de `pve1` et `pve2`, activer **Wake-on-LAN (PCIe/LAN)**, relever les adresses MAC (`ip link`) et vérifier sous Linux que `ethtool <iface>` retourne `Wake-on: g`.
+2. Sur **chaque** CT/VM (hors templates), ajouter le tag `home-pve1` ou `home-pve2`, définir `Start at boot` (`onboot=1` pour les services critiques, `0` pour le lab) et éventuellement `startup: order=N`.
 
-## 2. Préparation du contrôleur (Raspberry Pi / Debian / Ubuntu)
+---
 
-### A. Dépendances et utilisateur `ansible`
+## Étape 2 — Préparer le contrôleur (`ctrl-hq-01`)
+
+### 2.1 Dépendances système, utilisateur `ansible` et clé SSH (en `root`)
 
 ```bash
-sudo apt update
-sudo apt install -y git ansible python3 jq wakeonlan nginx corosync-qnetd openssl rsync
+apt update && apt install -y \
+  git ansible python3 jq wakeonlan nginx corosync-qnetd rsync openssl sudo
 
-sudo useradd -m -s /bin/bash ansible
+useradd -m -s /bin/bash ansible
+mkdir -p /var/log/sudo-io /etc/ansible
+chmod 750 /var/log/sudo-io
+
 sudo -u ansible ssh-keygen -t ed25519 -f /home/ansible/.ssh/id_ed25519 -N ""
 ```
 
-Copier `/home/ansible/.ssh/id_ed25519.pub` dans `/home/ansible/.ssh/authorized_keys` (droits `600`, de préférence avec les restrictions `from="198.18.10.254/32",no-port-forwarding,no-X11-forwarding,no-agent-forwarding` — voir [SECURITY.md](SECURITY.md)) sur `pve1` et `pve2`, puis enregistrer les empreintes SSH (`host_key_checking = True`) et vérifier la connexion :
+Poser la règle `sudoers` sur le contrôleur :
 
 ```bash
-sudo -u ansible ssh-keyscan -t ed25519 198.18.10.1 198.18.10.2 >> /home/ansible/.ssh/known_hosts
-sudo -u ansible ssh ansible@198.18.10.1 "hostname"
-sudo -u ansible ssh ansible@198.18.10.2 "hostname"
+cat << 'EOF' > /etc/sudoers.d/ansible
+Defaults:ansible log_input, log_output, syslog=authpriv, timestamp_timeout=0
+ansible ALL=(ALL:ALL) ALL
+EOF
+chmod 440 /etc/sudoers.d/ansible
+visudo -cf /etc/sudoers.d/ansible
 ```
 
-### B. Raccordement du QDevice (3e vote Quorum)
-
-Depuis `pve1` (en `root`, avec accès SSH temporaire vers le contrôleur pour l'échange de certificat `qnetd`) :
+Copier la clé publique sur `pve1` et `pve2` et enregistrer leurs empreintes (`known_hosts`) :
 
 ```bash
-pvecm qdevice setup 198.18.10.254
+sudo -iu ansible
+ssh-copy-id -i ~/.ssh/id_ed25519.pub ansible@198.18.10.1
+ssh-copy-id -i ~/.ssh/id_ed25519.pub ansible@198.18.10.2
+ssh ansible@198.18.10.1 "hostname"
+ssh ansible@198.18.10.2 "hostname"
+```
+
+### 2.2 Raccorder le QDevice (`corosync-qnetd:5403`, 3e vote Quorum)
+
+Depuis **`pve1`** en `root` (accès SSH `root` temporaire vers `198.18.10.5` le temps de l'échange de certificats NSS) :
+
+```bash
+pvecm qdevice setup 198.18.10.5
 pvecm status
 ```
 
-`pvecm status` doit afficher `Total votes: 3`, `Quorum: 2`, avec `Qdevice` actif sur le port `5403`.
+`pvecm status` doit afficher `Total votes: 3`, `Quorum: 2`, et la ligne `Qdevice` active avec les drapeaux `A,V`.
 
-### C. Clonage du projet et configuration depuis les `.defaults` et `.conf.example`
+---
 
-En tant qu'utilisateur `ansible` sur le contrôleur :
+## Étape 3 — Cloner et exécuter l'assistant interactif (`install_wizard.bash`)
+
+En tant qu'utilisateur **`ansible`** sur le contrôleur :
 
 ```bash
 cd /home/ansible
 git clone <URL_DEPOT> pve-controller
 cd pve-controller
 
-# Inventaires et variables
-cp inventory/hosts.yml.defaults inventory/hosts.yml
-cp inventory/group_vars/all/main.yml.defaults inventory/group_vars/all/main.yml
-cp inventory/group_vars/all/web_guests.yml.defaults inventory/group_vars/all/web_guests.yml
-cp inventory/group_vars/all/ceph.yml.defaults inventory/group_vars/all/ceph.yml
-cp inventory/group_vars/all/external_backups.yml.defaults inventory/group_vars/all/external_backups.yml
-
-# Fichiers .conf des wrappers CLI
-for F in scripts/*.conf.example
-do
-  cp "$F" "${F%.example}"
-done
-
-mkdir -p state && chmod 700 state
-chmod 600 inventory/group_vars/all/main.yml
+# Mode interactif guide (recommande)
+./scripts/install_wizard.bash
 ```
 
-Éditer les 5 fichiers copiés dans `inventory/` avec vos valeurs réelles (IP, adresses MAC WoL, token API Proxmox, CT/VM Web surveillés, disques Ceph `/dev/disk/by-id/...`, cibles de sauvegardes externes). Si vous n'utilisez pas Ceph ou les sauvegardes externes, définir respectivement `ceph_enabled: false` et `external_backups_enabled: false`.
+*(Pour une automatisation CI/IaC : copier `scripts/install_wizard.conf.example` en `scripts/install_wizard.conf`, l'éditer, puis lancer `./scripts/install_wizard.bash --non-interactive`.)*
 
-Générer la clé secrète d'authentification Web :
+L'assistant génère automatiquement :
+* `ansible.cfg` (avec `vault_password_file`, clé SSH, `pipelining` et `ControlMaster`),
+* `inventory/hosts.yml`, `main.yml` (`0600`), `web_guests.yml`, `ceph.yml` et `external_backups.yml`,
+* tous les `scripts/*.conf` à partir des `.conf.example`,
+* `state/` (`0700`) et `state/auth_secret.key` (`0600`, secret 256 bits).
+
+---
+
+## Étape 4 — Configurer les coffres `ansible-vault` (Recommandé)
+
+Si vous avez laissé `Utiliser ansible-vault = true` dans l'assistant :
 
 ```bash
-python3 -c 'import secrets; print(secrets.token_hex(32))' > /home/ansible/pve-controller/state/auth_secret.key
-chmod 600 /home/ansible/pve-controller/state/auth_secret.key
+# 1. Creer le mot de passe maitre Vault (en root)
+python3 -c 'import secrets; print(secrets.token_urlsafe(32))' > /etc/ansible/.vault_pass
+chown ansible:ansible /etc/ansible/.vault_pass
+chmod 400 /etc/ansible/.vault_pass
+
+# 2. Creer les 3 coffres chiffres (en compte ansible)
+sudo -iu ansible
+cd /home/ansible/pve-controller
+mkdir -p inventory/host_vars/pve1 inventory/host_vars/pve2
+
+# Contenu : VAULT_PVE_API_TOKEN_SECRET: "<UUID_TOKEN_PROXMOX>"
+ansible-vault create inventory/group_vars/all/vault.yml
+
+# Contenu : ansible_become_password: "<MDP_SUDO_PVE1>"
+ansible-vault create inventory/host_vars/pve1/vault.yml
+
+# Contenu : ansible_become_password: "<MDP_SUDO_PVE2>"
+ansible-vault create inventory/host_vars/pve2/vault.yml
+
+chmod 600 inventory/group_vars/all/vault.yml \
+          inventory/host_vars/pve1/vault.yml \
+          inventory/host_vars/pve2/vault.yml
+
+# 3. Valider la connexion Ansible + become Vault
+ansible pve_cluster -m command -a "pveversion"
 ```
 
-### D. Raccordement `ansible-vault` (si Option 2 Zero-Trust retenue)
+---
 
-1. Créer la passphrase maître hors Git sur le contrôleur (64 caractères aléatoires, archivée dans votre gestionnaire de mots de passe) :
-   ```bash
-   sudo mkdir -p /etc/ansible
-   openssl rand -base64 48 | tr -dc 'A-Za-z0-9@#%+=_' | head -c 64 | sudo tee /etc/ansible/.vault_pass >/dev/null
-   sudo chown ansible:ansible /etc/ansible/.vault_pass
-   sudo chmod 0400 /etc/ansible/.vault_pass
-   ```
-2. Référencer ce fichier dans `ansible.cfg` sous `[defaults]` :
-   ```ini
-   vault_password_file = /etc/ansible/.vault_pass
-   ```
-3. Créer les coffres chiffrés par nœud (`inventory/host_vars/pve1/vault.yml` et `pve2/vault.yml`) ainsi que le coffre API (`inventory/group_vars/all/vault.yml`) :
-   ```bash
-   mkdir -p inventory/host_vars/pve1 inventory/host_vars/pve2
+## Étape 5 — Déployer `systemd` et Nginx HTTPS (sur le contrôleur, en `root`)
 
-   # Dans chacun : ansible_become_password: "<MDP_UNIQUE_DU_NOEUD>"
-   ansible-vault create inventory/host_vars/pve1/vault.yml
-   ansible-vault create inventory/host_vars/pve2/vault.yml
-
-   # Dans group_vars/all/vault.yml : VAULT_PVE_API_TOKEN_SECRET: "<TOKEN_API_PVE>"
-   ansible-vault create inventory/group_vars/all/vault.yml
-   ```
-   Puis référencer `pve_api_token_secret: "{{ VAULT_PVE_API_TOKEN_SECRET }}"` dans `inventory/group_vars/all/main.yml`.
-
-> **Astuce Docs-as-Code / Déploiement sans `.git` en production :** pour une exploitation Zero-Trust stricte, vous pouvez conserver un clone Git en **lecture seule** dans `/opt/pve-controller-src` et synchroniser le code propre vers `/home/ansible/pve-controller` (sans `.git`, en préservant `state/` et en injectant les fichiers privés + liens symboliques `host_vars/` depuis votre dépôt d'infrastructure privé via un rôle Ansible dédié).
-
-## 3. Services `systemd` et Reverse-Proxy Nginx
-
-Les 5 unités prêtes à l'emploi sont fournies dans le dossier `systemd/` du dépôt.
-
-### A. Unité Web sandboxée (`/etc/systemd/system/pve-controller-web.service`)
-
-```ini
-[Unit]
-Description=Proxmox VE Infrastructure Web Controller
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-User=ansible
-Group=ansible
-WorkingDirectory=/home/ansible/pve-controller
-Environment="HOME=/home/ansible"
-Environment="PYTHONUNBUFFERED=1"
-Environment="ANSIBLE_FORCE_COLOR=0"
-Environment="PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-ExecStart=/usr/bin/python3 /home/ansible/pve-controller/web/web_controller.py 8080
-Restart=always
-RestartSec=3
-
-# Durcissement Sandbox systemd
-# Si le dashboard lance daily_maintenance avec local_push (sudo bkp-pull-stream)
-# ou sudo-io local, conserver NoNewPrivileges=false, RestrictSUIDSGID=false et -/var/log/sudo-io.
-# En l'absence de sudo local, NoNewPrivileges=true et RestrictSUIDSGID=true peuvent etre actives.
-UMask=0077
-NoNewPrivileges=false
-ProtectSystem=strict
-ReadWritePaths=/home/ansible/pve-controller/state /home/ansible/.ansible /tmp -/var/log/sudo-io
-ProtectKernelTunables=true
-ProtectKernelModules=true
-ProtectControlGroups=true
-ProtectKernelLogs=true
-ProtectClock=true
-PrivateDevices=true
-RestrictSUIDSGID=false
-LockPersonality=true
-RestrictRealtime=true
-RestrictNamespaces=true
-RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
-SystemCallArchitectures=native
-
-[Install]
-WantedBy=multi-user.target
-```
-
-### B. Installation et activation des 5 unités `systemd` (Web + Timers)
-
-Le dossier `systemd/` contient également :
-* `pve-eco-watcher.service` + `pve-eco-watcher.timer` : exécution toutes les 5 minutes (sonde de conformité + extinction automatique uniquement si le mode actif est `eco` ou `eco_plus`).
-* `pve-daily-maintenance.service` + `pve-daily-maintenance.timer` : exécution quotidienne à `07:00` (réplication ZFS + `vzdump` + sauvegardes externes + retour au mode initial).
-
-Installation et activation :
+### 5.1 Unités `systemd` (Web + Watcher Idle 5 min + Maintenance 07h00)
 
 ```bash
-sudo cp /home/ansible/pve-controller/systemd/pve-*.service \
-        /home/ansible/pve-controller/systemd/pve-*.timer \
-        /etc/systemd/system/
-sudo chmod 0644 /etc/systemd/system/pve-*.service /etc/systemd/system/pve-*.timer
-sudo systemctl daemon-reload
-sudo systemctl enable --now \
+cp /home/ansible/pve-controller/systemd/pve-*.service /etc/systemd/system/
+cp /home/ansible/pve-controller/systemd/pve-*.timer   /etc/systemd/system/
+
+# Verifier que -/var/log/sudo-io est present dans ReadWritePaths=
+grep 'ReadWritePaths=' /etc/systemd/system/pve-controller-web.service
+
+systemctl daemon-reload
+systemctl enable --now \
   pve-controller-web.service \
   pve-eco-watcher.timer \
   pve-daily-maintenance.timer
 ```
 
-### C. Nginx HTTPS
-
-Suivre la configuration complète (certificat TLS, rate-limiting, allowlist IP et masquage `/login`) dans [SECURITY.md](SECURITY.md).
-
-## 4. Installation optionnelle de Ceph (`setup_ceph.yml`)
-
-Prérequis : un disque dédié non monté par nœud Ceph, identifié par son chemin persistant `/dev/disk/by-id/...` (relevé via `lsblk` et `ls -l /dev/disk/by-id/`), renseigné dans `inventory/group_vars/all/ceph.yml`.
+### 5.2 Certificat TLS auto-signé et Reverse-Proxy Nginx
 
 ```bash
-ansible-playbook -i /home/ansible/pve-controller/inventory/hosts.yml \
-  /home/ansible/pve-controller/playbooks/setup_ceph.yml
+mkdir -p /etc/ssl/pve-controller
+openssl req -x509 -nodes -days 3650 -newkey ec \
+  -pkeyopt ec_paramgen_curve:secp384r1 \
+  -keyout /etc/ssl/pve-controller/pve-ctrl.key \
+  -out /etc/ssl/pve-controller/pve-ctrl.crt \
+  -subj "/CN=pve-controller" \
+  -addext "subjectAltName=IP:198.18.10.5"
+chmod 600 /etc/ssl/pve-controller/pve-ctrl.key
+chmod 644 /etc/ssl/pve-controller/pve-ctrl.crt
 ```
 
-* Le playbook est idempotent et **refuse par défaut** tout disque non vierge. Si un disque contient d'anciennes partitions à effacer (après vérification visuelle), relancer avec `-e "wipe_disks=true"`.
-* **Spécificité cluster 2 nœuds** : configurer `osd_pool_default_size = 2` et `osd_pool_default_min_size = 1` dans `/etc/pve/ceph.conf`, redémarrer `ceph-mon` et `ceph-mgr` sur les deux nœuds, et activer `krbd 1` sur le stockage RBD (obligatoire pour les conteneurs LXC).
+Copier les blocs `00-security-limits.conf` et `pve-controller` depuis [docs/SECURITY.md](SECURITY.md) en adaptant vos directives `allow`, puis activer le vhost :
 
-### Veille automatique au boot pour les OSD sur disques mécaniques (HDD)
+```bash
+ln -sf /etc/nginx/sites-available/pve-controller /etc/nginx/sites-enabled/pve-controller
+nginx -t && systemctl reload nginx
+```
 
-Sur chaque nœud PVE muni d'un HDD Ceph, créer `/etc/systemd/system/ceph-hdd-spindown.service` (mise en veille après 5 min d'inactivité hors mode `ceph`) :
+---
+
+## Étape 6 — Modules optionnels
+
+### Module A — Sauvegardes externes Zero-Transit (`bkp-pull-stream` `v3.2.0`)
+
+1. **Sur le contrôleur (`root`) :** installer le script et le `sudoers` **après `ansible` en ordre ASCII** :
+   ```bash
+   cp /home/ansible/pve-controller/scripts/external-backups/bkp-pull-stream.bash /usr/local/sbin/
+   cp /home/ansible/pve-controller/scripts/external-backups/bkp-pull-stream.conf.defaults /usr/local/sbin/bkp-pull-stream.conf
+   chmod 750 /usr/local/sbin/bkp-pull-stream.bash
+   chmod 640 /usr/local/sbin/bkp-pull-stream.conf
+
+   cp /home/ansible/pve-controller/scripts/external-backups/pull_ansible_bkp.sudoers.example \
+     /etc/sudoers.d/pull_ansible_bkp
+   chmod 440 /etc/sudoers.d/pull_ansible_bkp
+   visudo -cf /etc/sudoers.d/pull_ansible_bkp
+   ```
+   Éditer `/usr/local/sbin/bkp-pull-stream.conf` (`USER_SSH_LOCAL="ansible"`, `DEST_RSYNC_SSH="ansible@198.18.10.1"`, `SOURCE_CHEMINS_PROJETS="conf"` ou `"deploy_map"`).
+2. **Sur `pve1` (`root`) :** poser la règle `rsync` cible (toujours nommée `pull_ansible_bkp`) et la clé de tirage pour les VM externes :
+   ```bash
+   cp pull_ansible_bkp_pve1.sudoers.example /etc/sudoers.d/pull_ansible_bkp
+   chmod 440 /etc/sudoers.d/pull_ansible_bkp
+   visudo -cf /etc/sudoers.d/pull_ansible_bkp
+
+   ssh-keygen -t ed25519 -f /root/.ssh/id_ed25519_bkp_pull -N ""
+   zfs create -o compression=zstd -o acltype=posixacl -o xattr=sa -o atime=off \
+     zfs-hdd-bulk/pbs-staging
+   ```
+   Voir [docs/EXTERNAL-BACKUPS.md](EXTERNAL-BACKUPS.md) pour ajouter des VM externes (`remote_pull`).
+
+### Module B — Stockage distribué Ceph RBD (`setup_ceph.yml`)
+
+1. Renseigner les disques vierges `/dev/disk/by-id/...` de `pve1` et `pve2` dans `inventory/group_vars/all/ceph.yml` avec `ceph_enabled: true`.
+2. Lancer l'installation idempotente (ajouter `-e "wipe_disks=true"` uniquement après vérification visuelle si les disques ont d'anciennes partitions) :
+   ```bash
+   ansible-playbook -i inventory/hosts.yml playbooks/setup_ceph.yml
+   ```
+3. Sur un cluster 2 nœuds : vérifier `osd_pool_default_size = 2`, `osd_pool_default_min_size = 1` dans `/etc/pve/ceph.conf`, activer `krbd 1` sur le stockage RBD (obligatoire pour LXC) et créer `/etc/systemd/system/ceph-hdd-spindown.service` (`hdparm -S 60 /dev/disk/by-id/...`) sur chaque nœud équipé de HDD mécaniques.
+
+### Module C — Drop-in `forgejo_runner` (si vous surveillez un CT YunoHost/Forgejo)
+
+Pour éviter une race condition au réveil du CT (`dial tcp 127.0.0.1:6000: connection refused`), créer `/etc/systemd/system/forgejo_runner.service.d/10-wait-forgejo.conf` dans le CT :
 
 ```ini
 [Unit]
-Description=Mise en veille automatique du HDD Ceph apres 5 min d'inactivite
-After=local-fs.target
+After=network-online.target forgejo.service
+Wants=forgejo.service
 
 [Service]
-Type=oneshot
-ExecStart=/usr/sbin/hdparm -S 60 /dev/disk/by-id/REMPLACER_DISQUE_HDD
-
-[Install]
-WantedBy=multi-user.target
+Restart=on-failure
+RestartSec=10
 ```
+
+---
+
+## Étape 7 — Validation finale et premier accès
 
 ```bash
-systemctl daemon-reload && systemctl enable --now ceph-hdd-spindown.service
+# 1. Verifications syntaxiques completes (compte ansible)
+cd /home/ansible/pve-controller
+python3 -m py_compile web/web_controller.py
+for S in scripts/*.bash scripts/external-backups/*.bash; do bash -n "$S" || exit 1; done
+
+# 2. Executer les 10 sondes
+./scripts/probe_cluster.bash
+
+# 3. Verifier les services actifs (en root)
+sudo systemctl is-active corosync-qnetd pve-controller-web.service nginx \
+  pve-eco-watcher.timer pve-daily-maintenance.timer
+
+# 4. Recuperer l'URL d'enrolement unique du navigateur
+echo "[https://198.18.10.5/login?key=$(cat](https://198.18.10.5/login?key=$(cat) state/auth_secret.key)"
 ```
 
-## 5. Validation finale
-
-```bash
-# Syntaxe Python, YAML et scripts Bash
-python3 -m py_compile /home/ansible/pve-controller/web/web_controller.py
-python3 -c 'import yaml, glob; [yaml.safe_load(open(f)) for f in glob.glob("/home/ansible/pve-controller/playbooks/**/*.yml", recursive=True)]; print("YAML OK")'
-bash -n /home/ansible/pve-controller/scripts/*.bash \
-        /home/ansible/pve-controller/scripts/external-backups/*.bash
-
-# Test des 10 sondes et verification des timers
-/home/ansible/pve-controller/scripts/probe_cluster.bash
-systemctl list-timers 'pve-*' --no-pager
-```
+Ouvrir cette URL une seule fois depuis un poste autorisé par l'allowlist Nginx : le cookie HMAC `pve_ctrl_auth` est posé pour 1 an et la console d'administration s'ouvre immédiatement.

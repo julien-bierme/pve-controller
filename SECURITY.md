@@ -1,16 +1,27 @@
-# Politique de sécurité
+# Politique de Sécurité (`pve-controller`)
 
-## Versions supportées
+## Modèle de confiance
 
-Seule la branche principale (`main`) et le dernier tag de version publié bénéficient de correctifs de sécurité.
+`pve-controller` orchestre un cluster Proxmox VE critique et doit être déployé exclusivement sur un réseau d'administration isolé (VLAN d'administration ou VPN WireGuard) :
 
-## Bonnes pratiques de déploiement
+* **Aucune exposition publique directe :** le serveur WSGI écoute uniquement sur `127.0.0.1:8080`, derrière Nginx HTTPS muni d'une allowlist IP stricte (`deny all` par défaut) et d'un rate-limiting dédié.
+* **Moindre privilège et zéro mot de passe en clair :** les secrets (`ansible_become_password`, token API Proxmox, secret HMAC) sont protégés par `ansible-vault` et exclus de Git via `.gitignore`.
+* **Audit `sudo-io` et exceptions ciblées :** aucune règle `NOPASSWD: ALL` n'est requise ; seules les commandes de flux backup sont autorisées via `/etc/sudoers.d/pull_ansible_bkp` (évalué après `ansible` en ordre ASCII).
+* **Sandboxing `systemd` :** le service Web tourne sous `ProtectSystem=strict` avec écriture limitée à `state/`, `~/.ansible`, `/tmp` et `-/var/log/sudo-io`.
 
-* Exécutez toujours le script sous un compte système dédié sans privilèges (`webjobs`) via le modèle d'unité `systemd` confiné (`ProtectSystem=strict`, `NoNewPrivileges=true`, `PrivateTmp=true`).
-* Ne versionnez jamais vos fichiers `.conf` de production ni aucun fichier `secrets.env` dans un dépôt Git public.
-* Appliquez les permissions minimales : `0750` sur le script (`root:webjobs`), `0640` sur la configuration et `0600` sur tout fichier de secret éventuel.
-* En production derrière un pare-feu sortant, limitez le trafic sortant du compte d'exécution aux seuls endpoints HTTPS nécessaires (et à la résolution DNS).
+Pour le détail complet des règles `sudoers`, clés SSH, Nginx et l'audit de conformité, consulter [docs/SECURITY.md](docs/SECURITY.md).
+
+## Versions maintenues
+
+| Version | Statut de support sécurité |
+| :---: | :--- |
+| `v2.x` (`main`) | Maintenue activement |
+| `< v2.0` | Non maintenue |
 
 ## Signaler une vulnérabilité
 
-Si vous découvrez une faille de sécurité (injection de commande, mauvaise gestion de chemin, fuite de privilèges), merci de ne pas ouvrir d'issue publique contenant un exploit actif. Utilisez l'onglet **Security Advisories** du dépôt ou contactez directement le mainteneur pour une divulgation coordonnée.
+Ne pas ouvrir d'issue publique contenant un exploit ou une faille non corrigée. Utiliser les canaux privés de sécurité du dépôt (ou contacter le mainteneur) en précisant :
+
+1. Le composant affecté (`web_controller.py`, playbook, script Bash ou configuration Nginx/`sudoers`).
+2. Les étapes minimales de reproduction et l'impact estimé.
+3. Toute piste de correctif éventuelle.

@@ -1,109 +1,82 @@
-# Sauvegardes externes Zero-Transit (Contrôleur & VM externes)
+# Sauvegardes externes Zero-Transit (`bkp-pull-stream` v3.2.0)
 
-[← Accueil](linux/pve-controller/README.md) | [Exploitation →](docs/OPERATIONS.md)
+[← Installation](INSTALLATION.md) | [Sécurité →](SECURITY.md)
 
-Ce module étend le cycle `daily_maintenance.yml` pour sauvegarder le contrôleur Raspberry Pi et les serveurs externes (ex. VM cloud derrière WireGuard) directement sur le stockage ZFS BULK de `pve1`, sans fichier temporaire sur la source ni transit par le Raspberry Pi.
+Ce module étend `daily_maintenance.yml` pour sauvegarder le contrôleur et des serveurs externes (ex. VPS derrière WireGuard) directement sur le stockage ZFS BULK de `pve1`, **sans fichier temporaire sur la source, sans `ssh ... "sudo bash"` brut et sans transit par le contrôleur pour les VM distantes**.
 
-## Architecture et flux réseau
+## 1. Architecture Zero-Transit (`delegate_to` + `become: true`)
 
-Le Raspberry Pi orchestre les tâches via Ansible (`playbooks/tasks/task_external_backups.yml` et `task_external_backups_target.yml`), mais délègue l'ensemble des opérations privilégiées sur le nœud de stockage (`pve1`) via **`delegate_to: "{{ external_backups_storage_node }}"` + `become: true`** (consommant nativement `host_vars/<node>/vault.yml`, sans aucun appel `ssh ... "sudo bash"` brut).
+`task_external_backups.yml` délègue chaque cible à `task_external_backups_target.yml`. Toutes les opérations sur `pve1` utilisent nativement `delegate_to: "{{ external_backups_storage_node }}"` et `become: true` (mot de passe `sudo` fourni en RAM par `ansible-vault`). Chaque pilier utilise `failed_when: false`, `sudo -n` et des garde-fous `timeout` (`1800s` ZFS, `900s` Projets, `--timeout=120` I/O `rsync`) : un échec n'interrompt jamais la restauration du mode actif en fin de maintenance.
 
-| Source | Méthode | Sens SSH | Destination système (`zfs_sync`) | Destination Projets (`projects`) |
-|---|---|---|---|---|
-| **Contrôleur Pi** | `local_push` | Pi → `pve1` | `zfs-hdd-bulk/pbs-staging/<id>` (`push_rsync`) | Sync directe incrémentale `push_projects` vers `files/Backups/...` (ou copie locale depuis `pbs-staging`) |
-| **VM externe (WireGuard)** | `remote_pull` | `pve1` → `VM:22` | `zfs-hdd-bulk/pbs-staging/<id>` (`rrsync -ro /`) | Pull direct incrémental `rsync -rltR` (`ControlMaster`) vers `files/Backups/...` |
+| Source | Méthode | Sens SSH | Système ZFS (`zfs_sync`) | Dossiers Projets (`projects`) |
+| :--- | :---: | :--- | :--- | :--- |
+| **Contrôleur (`ctrl-hq-01`)** | `local_push` | Contrôleur → `pve1` (`ansible`) | `zfs-hdd-bulk/pbs-staging/<id>` | `rsync -rltRs --inplace` direct vers `files/Backups/...` |
+| **VM externe (`198.18.99.10`)** | `remote_pull` | `pve1` → `VM:22` (`bkp-pull`) | `zfs-hdd-bulk/pbs-staging/<id>` | `rsync -rltR --inplace` direct depuis `pve1` vers `files/Backups/...` |
 
-### Modèle Zero-Trust sur les VM externes et sur le nœud de stockage
-* Aucun accès sortant n'est ouvert depuis la VM externe vers le LAN ou `pve1`.
-* `pve1` utilise une clé SSH dédiée (`/root/.ssh/id_ed25519_bkp_pull`) vers un compte dédié `bkp-pull` sans shell interactif.
-* Dans `authorized_keys`, l'option `command="sudo /usr/local/sbin/bkp-pull-stream.bash"` restreint strictement les appels aux modes autorisés (`rrsync -ro /` en lecture seule pour `zfs_sync`, `projects`, `full_img`).
-* Pour `full_img` en mode `local_push`, le flux est reçu dans un sas temporaire dédié (`/var/tmp/pve-bkp-incoming`, `0700`, appartenant à `ansible`) puis déplacé, vérifié et déplacé en `root` par Ansible sur `pve1` (zéro `sudo tee` distant).
+### Modèle Zero-Trust sur les VM externes
+* Aucun flux sortant ouvert depuis la VM externe vers le LAN ou `pve1`.
+* `pve1` utilise une clé SSH dédiée (`/root/.ssh/id_ed25519_bkp_pull`) vers le compte système `bkp-pull` sans shell.
+* Dans `/var/lib/bkp-pull/.ssh/authorized_keys`, `command="sudo /usr/local/sbin/bkp-pull-stream.bash",no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-pty` n'autorise que la lecture seule (`rrsync -ro /`, `projects`, `full_img`).
 
-## Référence de `bkp-pull-stream.bash` (`v3.1.0`)
+## 2. Pilotage dynamique par `deploy-map.csv` ou manuel (`.conf`)
 
-Le script `scripts/external-backups/bkp-pull-stream.bash` est déployé dans `/usr/local/sbin/bkp-pull-stream.bash` (`0750`, `root:root`) avec sa configuration `/usr/local/sbin/bkp-pull-stream.conf` (`0640`, `root:root`). Il expose 5 modes stricts :
+Depuis `bkp-pull-stream.bash` **`v3.2.0`**, les chemins sauvegardés par le pilier `projects` peuvent être dérivés automatiquement d'un inventaire CSV de déploiement (`projet;machine;type_source;chemin_source;chemin_cible;...;actif`) — ou rester 100 % manuels :
 
-| Mode / Déclencheur | Contexte d'appel | Comportement |
-|---|---|---|
-| `rsync --server --sender *` *(via `SSH_ORIGINAL_COMMAND`)* | VM externe (`remote_pull`) | Exécute `exec /usr/bin/rrsync -ro /` (lecture seule stricte pour `zfs_sync` et `projects`). |
-| `projects` | Flux `stdout` (`remote_pull` ou local) | Diffuse une archive `tar` compressée (`pigz`/`gzip`) des chemins listés dans `CHEMINS_PROJETS`. |
-| `full_img` | Flux `stdout` (`remote_pull` ou `local_push`) | Exécute `fstrim` (si `EXEC_FSTRIM=true`), `sync`, puis `dd bs=4M \| pigz/gzip` sur `DISQUE_SYSTEME`. |
-| `push_rsync` *(local uniquement, refuse `SSH_ORIGINAL_COMMAND`)* | Contrôleur (`local_push`) | Pousse `/` en `rsync -aAX --inplace --numeric-ids --delete` vers `DEST_RSYNC_SSH:DEST_RSYNC_DIR` (`--rsync-path="sudo /usr/bin/rsync"`). |
-| `push_projects` *(local uniquement, refuse `SSH_ORIGINAL_COMMAND`)* | Contrôleur (`local_push`) | Pousse uniquement `CHEMINS_PROJETS` en `rsync -rltRs --inplace --delete --delete-excluded` (`-s` protège les espaces) vers `DEST_RSYNC_SSH:DEST_PROJ_DIR`. |
+| Cible | Fichier de configuration | Mode automatique `deploy_map` | Mode manuel `conf` (ou repli auto si CSV absent) |
+| :--- | :--- | :--- | :--- |
+| **Contrôleur (`local_push`)** | `/usr/local/sbin/bkp-pull-stream.conf` | `SOURCE_CHEMINS_PROJETS="deploy_map"` + `DEPLOY_MAP_FILE` + `DEPLOY_MAP_MACHINE` + `CHEMINS_PROJETS_EXTRA` (certificats TLS, QDevice, `state/`). | `SOURCE_CHEMINS_PROJETS="conf"` → utilise `CHEMINS_PROJETS`. |
+| **VM externe (`remote_pull`)** | `inventory/group_vars/all/external_backups.yml` | `projects_source: "deploy_map"` + `deploy_map_machine` + `projects_extra_paths` (`etc/letsencrypt`, `var/www`). | `projects_source: "conf"` → utilise `projects_paths`. |
 
-### Variables de `bkp-pull-stream.conf`
+Vérifier à tout moment la liste résolue sur le contrôleur :
+```bash
+sudo /usr/local/sbin/bkp-pull-stream.bash --print-paths
+```
 
-| Variable | Usage |
-|---|---|
-| `DISQUE_SYSTEME` | Périphérique bloc pour `full_img` (ex. `/dev/sda` ou `/dev/mmcblk0`). |
-| `CHEMINS_PROJETS` | Liste des dossiers projets séparés par des espaces. |
-| `EXCLUSIONS_PROJETS` / `EXCLUSIONS_RSYNC` | Motifs `--exclude` (ex. `*.tmp`, `/proc/*`, `*/SAUVEGARDES_1MOIS`). |
-| `NIVEAU_GZIP` / `EXEC_FSTRIM` / `BIN_RRSYNC` | Niveau de compression (`1`), activation `fstrim`, chemin `/usr/bin/rrsync`. |
-| `USER_SSH_LOCAL` | Compte local portant la clé SSH vers `pve1` (ex. `ansible` ; vide sur VM externe). |
-| `DEST_RSYNC_SSH` | Cible SSH `ansible@198.18.10.1` (vide sur VM externe). |
-| `DEST_RSYNC_DIR` / `DEST_PROJ_DIR` | Chemins cibles sur `pve1` pour `push_rsync` (mountpoint ZFS) et `push_projects` (dossier Projets). |
+## 3. Les 3 piliers, ZFS et préparation PBS
 
-### Matrice des règles `sudoers` minimales
+1. **`zfs_sync` (Système complet incrémental + snapshot 30 j) :**
+   * Datasets `zfs-hdd-bulk/pbs-staging/<id>` (`compression=zstd`, `acltype=posixacl`, `xattr=sa`, `atime=off`).
+   * `rsync -aAX --inplace --numeric-ids --delete --timeout=120` avec exclusions obligatoires des pseudo-FS (`/proc/*`, `/sys/*`, `/dev/*`, `/run/*`, `/tmp/*`, `/mnt/*`, `/media/*`, `/lost+found`, `/var/cache/apt/archives/*`, `/var/tmp/*`).
+   * Snapshot `@bkp-YYYYMMDD-HHMM`, vérification santé `zpool status -x` + fichier sentinelle (`etc/passwd`) et purge automatique au-delà de 30 jours. Prêt pour export `proxmox-backup-client` vers PBS.
+2. **`projects` (Fichiers Projets lisibles dans un cloud/Nextcloud) :**
+   * Transfert incrémental direct + contrôle de sentinelle + `chown` différentiel (`external_backups_chown: "auto"` aligne automatiquement sur l'UID:GID du dossier parent sans réécrire les fichiers conformes).
+3. **`full_img` (Image disque brute `.img.gz`, optionnel) :**
+   * En `local_push`, flux `dd | pigz -1` via sas temporaire `/var/tmp/pve-bkp-incoming` (`ansible:ansible`, `0700`) sur `pve1` (zéro `sudo tee` via SSH).
+   * Validation intégrale (`pigz -t`, table de partitions `sfdisk -d`, `sha256sum -c`) avant renommage atomique et purge au-delà de 35 jours.
 
-| Machine | Fichier `/etc/sudoers.d/` | Règle minimale exacte |
-|---|---|---|
-| **Contrôleur** | `02_ansible_bkp` | `ansible ALL=(root) NOPASSWD: /usr/local/sbin/bkp-pull-stream.bash projects, /usr/local/sbin/bkp-pull-stream.bash full_img, /usr/local/sbin/bkp-pull-stream.bash push_rsync, /usr/local/sbin/bkp-pull-stream.bash push_projects` |
-| **Nœud ZFS (`pve1`)** | `02_ansible_bkp` | `ansible ALL=(root) NOPASSWD: /usr/bin/rsync --server *` |
-| **VM externe** | `bkp-pull` | `Defaults:bkp-pull env_keep += "SSH_ORIGINAL_COMMAND"` + `bkp-pull ALL=(root) NOPASSWD: /usr/local/sbin/bkp-pull-stream.bash` |
+## 4. Règles `sudoers` requises (ordre lexical ASCII critique)
 
-## Stockage ZFS, sobriété d'écriture et préparation PBS
+> Dans `/etc/sudoers.d/`, les chiffres (`0-9`) sont lus **avant** les lettres (`a-z`), et **la dernière règle correspondante l'emporte**. Si vous avez un fichier `/etc/sudoers.d/ansible` contenant `ansible ALL=(ALL:ALL) ALL`, ne nommez **jamais** vos exceptions `02_ansible_bkp` : elles seraient annulées. Nommez-les **`/etc/sudoers.d/pull_ansible_bkp`** (`p` > `a`).
 
-1. **Datasets ZFS dédiés (`zfs-hdd-bulk/pbs-staging/<id>`)** :
-   * Créés avec `compression=zstd`, `acltype=posixacl`, `xattr=sa` et `atime=off`, totalement isolés des conteneurs LXC/VM.
-   * Synchronisés en incrémental `rsync -aAX --inplace --numeric-ids --delete` (tolérant le code retour `24` de fichiers volatils en cours de rotation) pour conserver 100 % des métadonnées Linux tout en évitant la réécriture des blocs inchangés.
-   * Un snapshot ZFS en lecture seule (`@bkp-YYYYMMDD-HHMM`) est créé après chaque synchronisation, vérifié via un fichier sentinelle (`etc/passwd`) et l'état du pool (`zpool status -x`), avec purge automatique au-delà de **30 jours**.
-2. **Dossiers Projets incrémentaux (`files/Backups/...`)** :
-   * Synchronisés en incrémental (`rsync -rltR --inplace --delete --delete-excluded`, tolérant `rc=23` lorsqu'un chemin optionnel de `projects_paths` n'existe pas sur la cible) avec contrôle d'une sentinelle `sentinel_projects`.
-   * Application d'un `chown` différentiel automatique (`external_backups_chown: "auto"` ou `"UID:GID"`) pour l'accès en lecture depuis Nextcloud/YunoHost sans modifier les fichiers déjà conformes.
-   * Repli automatique : si `zfs_sync.enabled` vaut `false`, seuls les chemins de `projects_paths` sont synchronisés directement.
-3. **Images brutes mensuelles (`full_img`, optionnel)** :
-   * Flux `dd | pigz -1` écrit en `.tmp` sur `pve1`, validé intégralement par `pigz -t`, contrôle de table de partitions `sfdisk -d` et `sha256sum -c` avant renommage atomique.
-   * Désactivable par machine (`enabled: false`) pour éviter les lectures séquentielles lourdes sur VM cloud ou SSD vieillissants.
-4. **Transition Proxmox Backup Server (PBS)** :
-   * Les datasets `zfs-hdd-bulk/pbs-staging/<id>` constituent déjà un staging natif compatible `proxmox-backup-client` (export `.pxar` dédupliqué sans binaire ARM64 à maintenir sur les cibles).
+* **Sur le contrôleur :** installer `scripts/external-backups/pull_ansible_bkp.sudoers.example` dans `/etc/sudoers.d/pull_ansible_bkp` (`0440`).
+* **Sur le nœud de stockage `pve1` :** installer `scripts/external-backups/pull_ansible_bkp_pve1.sudoers.example` dans `/etc/sudoers.d/pull_ansible_bkp` (`0440`, autorise uniquement `/usr/bin/rsync --server *`).
+* **Sur chaque VM externe :** installer `scripts/external-backups/bkp-pull.sudoers.example` dans `/etc/sudoers.d/bkp-pull` (`0440`).
 
-## Surveillance (Sonde 10) et interface Web
+## 5. Ajouter une nouvelle VM externe
 
-* **Sonde 10 (`playbooks/checks/check_external_backups.yml`)** : lit `state/external_backups_status.json` à chaque `probe_cluster.bash` (même lorsque les nœuds PVE sont éteints) et vérifie la conformité par type (`max_age_days` : 7 jours pour `zfs_sync` et `projects`, 35 jours pour `full_img`, ou `DISABLED` → `N/A`).
-* **Cache hors-ligne (Section 4)** : `run_all_checks.yml` conserve le dernier relevé des réplications `pvesr` et des sauvegardes `vzdump` dans `state/cluster_status.json` (`from_cache: true`) lorsque tous les PVE sont éteints.
-* **Section 5 du dashboard** : affiche pour chaque machine la dernière date, la durée totale et l'état des 3 piliers (`Image complète`, `Système ZFS`, `Dossiers Projets`).
-
-## Ajouter une nouvelle VM externe
-
-Les modèles prêts à copier se trouvent dans `scripts/external-backups/bkp-pull-stream.bash`, `scripts/external-backups/bkp-pull-stream.conf.defaults` et `scripts/external-backups/bkp-pull.sudoers.example` (et `02_ansible_bkp.sudoers.example` pour le contrôleur).
-
-1. **Sur `pve1` (en `root`)** : créer le dataset enfant et enregistrer l'empreinte SSH :
+1. **Sur `pve1` (`root`) :**
    ```bash
    zfs create zfs-hdd-bulk/pbs-staging/<id_machine>
    chmod 700 /zfs-hdd-bulk/pbs-staging/<id_machine>
-   ssh-keyscan -t ed25519 <IP_VM> >> /root/.ssh/known_hosts
+   ssh-keyscan -t ed25519 198.18.99.10 >> /root/.ssh/known_hosts
    ```
-2. **Sur la nouvelle VM (en `root`)** : installer `rsync rrsync pigz`, créer le compte `bkp-pull`, déployer `/usr/local/sbin/bkp-pull-stream.{bash,conf}` + `/etc/sudoers.d/bkp-pull`, et autoriser la clé publique `/root/.ssh/id_ed25519_bkp_pull.pub` de `pve1` avec `command="sudo /usr/local/sbin/bkp-pull-stream.bash"`.
-3. **Sur pfSense** : autoriser `pve1` → `<IP_VM>:22/TCP`.
-4. **Sur le contrôleur (`inventory/group_vars/all/external_backups.yml`)** : ajouter une entrée dans `external_backups_targets`.
+2. **Sur la nouvelle VM (`root`) :** installer `rsync rrsync pigz`, créer l'utilisateur système `bkp-pull`, copier `bkp-pull-stream.bash` (`0750`) + `bkp-pull-stream.conf` (`0640`) dans `/usr/local/sbin/`, poser `/etc/sudoers.d/bkp-pull` (`0440`), et autoriser `/root/.ssh/id_ed25519_bkp_pull.pub` dans `/var/lib/bkp-pull/.ssh/authorized_keys` avec `command="sudo /usr/local/sbin/bkp-pull-stream.bash",no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-pty`.
+3. **Sur le pare-feu :** autoriser `pve1` (`198.18.10.1`) → `198.18.99.10:22/TCP`.
+4. **Sur le contrôleur (`inventory/group_vars/all/external_backups.yml`) :** ajouter l'entrée dans `external_backups_targets`.
 
-## Consulter l'historique (`zfs diff`) et restaurer
+## 6. Audit historique (`zfs diff`) et restauration
 
-### Voir les modifications dans le temps (sur `pve1` en `root`)
 ```bash
-# Lister les snapshots disponibles
+# Lister les snapshots et comparer deux dates sur pve1 (en root)
 zfs list -t snapshot -r zfs-hdd-bulk/pbs-staging
-
-# Lister les ajouts (+), modifications (M) et suppressions (-) entre deux dates
 zfs diff zfs-hdd-bulk/pbs-staging/<id>@bkp-DATE1 \
          zfs-hdd-bulk/pbs-staging/<id>@bkp-DATE2
 
-# Comparer un fichier precis ligne par ligne
+# Comparer un fichier precis entre deux snapshots
 diff -u \
   /zfs-hdd-bulk/pbs-staging/<id>/.zfs/snapshot/bkp-DATE1/etc/nginx/nginx.conf \
   /zfs-hdd-bulk/pbs-staging/<id>/.zfs/snapshot/bkp-DATE2/etc/nginx/nginx.conf
 ```
 
-### Restauration
-* **Raspberry Pi (bare-metal)** : partitionner/formater le support neuf (`boot/firmware` FAT32 + `/` ext4), monter les deux partitions sous `/mnt/newroot`, réinjecter le snapshot via `rsync -aAX --numeric-ids --delete`, mettre à jour les `PARTUUID` dans `/mnt/newroot/etc/fstab` et `/mnt/newroot/boot/firmware/cmdline.txt`, puis recréer `/proc /sys /dev /run /tmp /mnt /media`.
-* **VM cloud externe** : déployer une image officielle vierge, réinstaller les paquets applicatifs, puis réinjecter uniquement les dossiers de configuration et données depuis `.zfs/snapshot/bkp-YYYYMMDD-HHMM/` via `rsync -aAXR --numeric-ids` avant de recharger `nftables`, WireGuard et Nginx.
+* **Restauration bare-metal (contrôleur) :** partitionner le nouveau support, réinjecter le snapshot via `rsync -aAX --numeric-ids --delete`, aligner les `PARTUUID` dans `fstab` / `cmdline.txt` et recréer `/proc /sys /dev /run /tmp /mnt /media`.
+* **Restauration VM externe :** déployer une image OS vierge, réinstaller les paquets applicatifs, puis réinjecter uniquement les dossiers de configuration et données depuis `.zfs/snapshot/bkp-YYYYMMDD-HHMM/` via `rsync -aAXR --numeric-ids`.

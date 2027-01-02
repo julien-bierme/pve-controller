@@ -1,0 +1,40 @@
+#
+# Auteur       : Julien Bierme
+# Fichier      : install_wizard.conf.example
+# Description  : Variables par defaut pour scripts/install_wizard.bash.
+#
+################################################################################
+
+# ------------------------------------ #
+#    DEBUT   install_wizard.conf       #
+# ------------------------------------ #
+
+WIZ_PVE1_IP="198.18.10.1"
+WIZ_PVE1_MAC="02:00:00:00:01:01"
+WIZ_PVE2_IP="198.18.10.2"
+WIZ_PVE2_MAC="02:00:00:00:01:02"
+WIZ_BROADCAST="198.18.10.255"
+WIZ_CTRL_IP="198.18.10.5"
+WIZ_ALLOW_CIDR="198.18.0.0/15"
+WIZ_API_USER="ansible@pam"
+WIZ_API_TOKEN_ID="controller-token"
+WIZ_API_TOKEN_SECRET="CHANGER_TOKEN_SECRET_PVE"
+WIZ_USE_VAULT="true"
+WIZ_VAULT_PASS_FILE="/etc/ansible/.vault_pass"
+WIZ_SSH_KEY="/home/ansible/.ssh/id_ed25519"
+WIZ_CEPH_ENABLED="false"
+WIZ_CEPH_POOL="ceph-rbd"
+WIZ_CEPH_LOCAL_ST="zfs-ssd-fast"
+WIZ_WEB_ENABLED="true"
+WIZ_WEB_VMID="100"
+WIZ_WEB_NAME="YunoHost"
+WIZ_WEB_IP="198.18.20.1"
+WIZ_WEB_URL="https://apps.acme-lab.example"
+WIZ_WEB_FORGEJO="false"
+WIZ_EXT_BKP_ENABLED="false"
+WIZ_EXT_BKP_BASE="/zfs-hdd-bulk/Backups"
+WIZ_EXT_BKP_SOURCE="conf"
+
+# ---------------------------------------------------------------------------- #
+#                                    FIN                                       #
+# ---------------------------------------------------------------------------- #
